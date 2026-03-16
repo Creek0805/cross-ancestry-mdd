@@ -39,7 +39,7 @@ def prepare_mrmega_format(input_file, output_file):
     logger.info(f"Loaded {original_rows} rows from {input_file}")
     
     # Check required columns exist
-    required_cols = ['SNP', 'EA', 'NEA', 'FREQ', 'BETA', 'SE', 'N']
+    required_cols = ['SNP', 'CHR', 'POS', 'EA', 'NEA', 'FREQ', 'BETA', 'SE', 'N']
     missing_cols = set(required_cols) - set(df.columns)
     if missing_cols:
         logger.error(f"Missing required columns: {missing_cols}")
@@ -67,25 +67,18 @@ def prepare_mrmega_format(input_file, output_file):
     # Column 8: N
     df_mrmega['N'] = df['N']
     
-    # Column 9-10: Extract CHROMOSOME and POSITION from SNP name
-    logger.info("Extracting CHROMOSOME and POSITION from SNP names")
-    snp_parts = df['SNP'].str.split(':', expand=True)
-    
-    if snp_parts.shape[1] >= 2:
-        df_mrmega['CHROMOSOME'] = snp_parts[0].str.replace('chr', '', regex=False)
-        df_mrmega['POSITION'] = pd.to_numeric(snp_parts[1], errors='coerce')
-    else:
-        logger.warning("SNP format is not chr:pos, attempting alternative parsing")
-        df_mrmega['CHROMOSOME'] = 0
-        df_mrmega['POSITION'] = 0
+    # Column 9-10: Use CHR and POS directly from input file
+    logger.info("Using CHROMOSOME and POSITION from input columns CHR and POS")
+    df_mrmega['CHROMOSOME'] = df['CHR']
+    df_mrmega['POSITION'] = df['POS']
     
     # Remove rows with missing values in critical columns
     initial_count = len(df_mrmega)
-    df_mrmega.dropna(subset=['MARKERNAME', 'EA', 'NEA', 'OR', 'OR_95L', 'OR_95U', 'EAF'], inplace=True)
+    df_mrmega.dropna(subset=['MARKERNAME', 'EA', 'NEA', 'OR', 'OR_95L', 'OR_95U', 'EAF', 'CHROMOSOME', 'POSITION'], inplace=True)
     
     # Remove rows with invalid chromosome or position
     df_mrmega = df_mrmega[
-        (df_mrmega['CHROMOSOME'] != 0) & 
+        (df_mrmega['CHROMOSOME'] > 0) & 
         (df_mrmega['POSITION'] > 0)
     ]
     
@@ -109,7 +102,7 @@ def prepare_mrmega_format(input_file, output_file):
     # Log data summary
     logger.info(f"OR range: [{df_mrmega['OR'].min():.4f}, {df_mrmega['OR'].max():.4f}]")
     logger.info(f"EAF range: [{df_mrmega['EAF'].min():.4f}, {df_mrmega['EAF'].max():.4f}]")
-    logger.info(f"Chromosome range: {df_mrmega['CHROMOSOME'].unique()[:10]}")
+    logger.info(f"Chromosome range: {sorted(df_mrmega['CHROMOSOME'].unique().tolist())}")
     
     return rows_after_filter
 
