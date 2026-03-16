@@ -8,7 +8,7 @@ mkdir -p result/mrmega/mdd_meta
 # Step 1: Prepare MR-MEGA input files with OR format
 echo ""
 echo "Step 1: Prepare MR-MEGA input files (convert BETA/SE to OR/CI)"
-~/apython scripts/mrmega/prepare_mrmega_input.py
+~/aiderpython scripts/mrmega/prepare_mrmega_input.py
 
 if [[ $? -ne 0 ]]; then
     echo "Error: Input file preparation failed"
