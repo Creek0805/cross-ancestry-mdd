@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 def liftover_coordinates(df, chain_file):
     """
     Convert genomic coordinates from hg19 to hg38 using LiftOver.
+    Only retain autosomal chromosomes (1-22).
     
     Args:
         df: DataFrame with CHR and POS columns
@@ -38,6 +39,7 @@ def liftover_coordinates(df, chain_file):
     initial_count = len(df)
     converted_positions = []
     failed_conversions = 0
+    sex_chromosome_count = 0
     
     logger.info("Starting coordinate conversion from hg19 to hg38")
     
@@ -49,11 +51,32 @@ def liftover_coordinates(df, chain_file):
         
         if result and len(result) > 0:
             new_chrom, new_pos, strand, score = result[0]
-            converted_positions.append({
-                'index': idx,
-                'new_CHR': int(new_chrom.replace('chr', '')),
-                'new_POS': new_pos
-            })
+            chrom_str = new_chrom.replace('chr', '')
+            
+            # Only keep autosomal chromosomes (1-22)
+            try:
+                chrom_int = int(chrom_str)
+                if 1 <= chrom_int <= 22:
+                    converted_positions.append({
+                        'index': idx,
+                        'new_CHR': chrom_int,
+                        'new_POS': new_pos
+                    })
+                else:
+                    sex_chromosome_count += 1
+                    converted_positions.append({
+                        'index': idx,
+                        'new_CHR': None,
+                        'new_POS': None
+                    })
+            except ValueError:
+                # Non-numeric chromosome (X, Y, M, etc.)
+                sex_chromosome_count += 1
+                converted_positions.append({
+                    'index': idx,
+                    'new_CHR': None,
+                    'new_POS': None
+                })
         else:
             failed_conversions += 1
             converted_positions.append({
@@ -76,7 +99,8 @@ def liftover_coordinates(df, chain_file):
     
     logger.info(f"Coordinate conversion completed")
     logger.info(f"Failed conversions: {failed_conversions}")
-    logger.info(f"Removed {rows_removed} rows with failed liftover")
+    logger.info(f"Sex/mitochondrial chromosomes filtered: {sex_chromosome_count}")
+    logger.info(f"Removed {rows_removed} rows with failed liftover or non-autosomal chromosomes")
     logger.info(f"Retained {len(df_clean)} rows after liftover")
     
     return df_clean
