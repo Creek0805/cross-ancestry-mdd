@@ -1,43 +1,42 @@
 #!/bin/bash
 
-echo "开始跨族裔 MR-MEGA 分析（二分类性状：抑郁症）"
+echo "Start cross-ancestry MR-MEGA analysis for binary trait: Major Depressive Disorder"
 
 # Create output directory
 mkdir -p result/mrmega/mdd_meta
-mkdir -p data/summary/mrmega/converted
 
-# Step 1: Convert BETA/SE to OR format
+# Step 1: Prepare MR-MEGA input files with OR format
 echo ""
-echo "===== 步骤 1: 转换 BETA/SE 格式为 OR/CI 格式 ====="
-~/apython scripts/mrmega/convert_beta_to_or.py
+echo "Step 1: Prepare MR-MEGA input files (convert BETA/SE to OR/CI)"
+~/apython scripts/mrmega/prepare_mrmega_input.py
 
 if [[ $? -ne 0 ]]; then
-    echo "错误: 格式转换失败"
+    echo "Error: Input file preparation failed"
     exit 1
 fi
 
-# Define converted input files
-INPUT1="data/summary/mrmega/converted/finngen_clear_OR.txt"
-INPUT2="data/summary/mrmega/converted/BBJ_clear_OR.txt"
-INPUT3="data/summary/mrmega/converted/PCG_UKB_clear_OR.txt"
-INPUT4="data/summary/mrmega/converted/TPMI_clear_OR.txt"
+# Define input files
+INPUT1="data/summary/mrmega/finngen_clear.txt"
+INPUT2="data/summary/mrmega/BBJ_clear.txt"
+INPUT3="data/summary/mrmega/PCG_UKB_clear.txt"
+INPUT4="data/summary/mrmega/TPMI_clear.txt"
 
 echo ""
-echo "===== 步骤 2: 检查转换后的文件 ====="
+echo "Step 2: Verify prepared files"
 for file in "$INPUT1" "$INPUT2" "$INPUT3" "$INPUT4"; do
     if [[ ! -f "$file" ]]; then
-        echo "错误: 文件不存在 - $file"
+        echo "Error: File does not exist - $file"
         exit 1
     fi
-    echo "  [OK] $file ($(wc -l < "$file") 行)"
+    echo "  [OK] $file ($(wc -l < "$file") lines)"
 done
 
 echo ""
-echo "检查第一个文件的列名..."
+echo "Check column headers of first file:"
 head -n 1 "$INPUT1"
 
 echo ""
-echo "===== 步骤 3: 创建队列列表文件 ====="
+echo "Step 3: Create cohort list file"
 COHORT_LIST="result/mrmega/mdd_meta/cohort_list.txt"
 cat > "$COHORT_LIST" << EOF
 $INPUT1
@@ -46,11 +45,11 @@ $INPUT3
 $INPUT4
 EOF
 
-echo "队列列表已创建: $COHORT_LIST"
+echo "Cohort list created: $COHORT_LIST"
 cat "$COHORT_LIST"
 
 echo ""
-echo "===== 步骤 4: 运行 PC3 模型 ====="
+echo "Step 4: Run MR-MEGA with PC3 model"
 ./software/MR-MEGA_v0.2/MR-MEGA \
   -i "$COHORT_LIST" \
   --pc 3 \
@@ -58,12 +57,12 @@ echo "===== 步骤 4: 运行 PC3 模型 ====="
   -o result/mrmega/mdd_meta/pc3
 
 if [[ $? -ne 0 ]]; then
-    echo "错误: PC3 模型运行失败"
+    echo "Error: PC3 model failed"
     exit 1
 fi
 
 echo ""
-echo "===== 步骤 5: 运行 PC2 模型 ====="
+echo "Step 5: Run MR-MEGA with PC2 model"
 ./software/MR-MEGA_v0.2/MR-MEGA \
   -i "$COHORT_LIST" \
   --pc 2 \
@@ -71,11 +70,11 @@ echo "===== 步骤 5: 运行 PC2 模型 ====="
   -o result/mrmega/mdd_meta/pc2
 
 if [[ $? -ne 0 ]]; then
-    echo "错误: PC2 模型运行失败"
+    echo "Error: PC2 model failed"
     exit 1
 fi
 
 echo ""
-echo "===== 全部运行完毕 ====="
-echo "结果文件位于: result/mrmega/mdd_meta/"
-ls -lh result/mrmega/mdd_meta/*.result 2>/dev/null || echo "警告: 未找到 .result 文件"
+echo "Analysis completed successfully"
+echo "Results saved to: result/mrmega/mdd_meta/"
+ls -lh result/mrmega/mdd_meta/*.result 2>/dev/null || echo "Warning: No .result files found"
