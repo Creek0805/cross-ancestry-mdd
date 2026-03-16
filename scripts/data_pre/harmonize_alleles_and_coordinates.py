@@ -2,6 +2,8 @@ import logging
 from pathlib import Path
 import pandas as pd
 from pyliftover import LiftOver
+from multiprocessing import Pool, cpu_count
+import numpy as np
 
 # Configure dual-channel logging
 output_dir = Path("data/summary/harmonized_data/harmonized")
@@ -21,29 +23,23 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def liftover_coordinates(df, chain_file):
+def liftover_chunk(args):
     """
-    Convert genomic coordinates from hg19 to hg38 using LiftOver.
-    Only retain autosomal chromosomes (1-22).
+    Worker function to process a chunk of coordinates for liftover.
+    Runs in parallel processes.
     
     Args:
-        df: DataFrame with CHR and POS columns
-        chain_file: Path to the chain file for coordinate conversion
+        args: Tuple of (chunk_data, chain_file_path)
         
     Returns:
-        DataFrame with updated coordinates
+        List of dictionaries with conversion results
     """
-    logger.info(f"Loading LiftOver chain file: {chain_file}")
-    lo = LiftOver(str(chain_file))
+    chunk_df, chain_file_path = args
+    lo = LiftOver(str(chain_file_path))
     
-    initial_count = len(df)
-    converted_positions = []
-    failed_conversions = 0
-    sex_chromosome_count = 0
+    results = []
     
-    logger.info("Starting coordinate conversion from hg19 to hg38")
-    
-    for idx, row in df.iterrows():
+    for idx, row in chunk_df.iterrows():
         chrom = f"chr{int(row['CHR'])}"
         pos = int(row['POS'])
         
@@ -53,40 +49,83 @@ def liftover_coordinates(df, chain_file):
             new_chrom, new_pos, strand, score = result[0]
             chrom_str = new_chrom.replace('chr', '')
             
-            # Only keep autosomal chromosomes (1-22)
             try:
                 chrom_int = int(chrom_str)
                 if 1 <= chrom_int <= 22:
-                    converted_positions.append({
+                    results.append({
                         'index': idx,
                         'new_CHR': chrom_int,
-                        'new_POS': new_pos
+                        'new_POS': new_pos,
+                        'status': 'success'
                     })
                 else:
-                    sex_chromosome_count += 1
-                    converted_positions.append({
+                    results.append({
                         'index': idx,
                         'new_CHR': None,
-                        'new_POS': None
+                        'new_POS': None,
+                        'status': 'sex_chromosome'
                     })
             except ValueError:
-                # Non-numeric chromosome (X, Y, M, etc.)
-                sex_chromosome_count += 1
-                converted_positions.append({
+                results.append({
                     'index': idx,
                     'new_CHR': None,
-                    'new_POS': None
+                    'new_POS': None,
+                    'status': 'sex_chromosome'
                 })
         else:
-            failed_conversions += 1
-            converted_positions.append({
+            results.append({
                 'index': idx,
                 'new_CHR': None,
-                'new_POS': None
+                'new_POS': None,
+                'status': 'failed'
             })
     
+    return results
+
+
+def liftover_coordinates(df, chain_file, n_cores=56):
+    """
+    Convert genomic coordinates from hg19 to hg38 using LiftOver with parallel processing.
+    Only retain autosomal chromosomes (1-22).
+    
+    Args:
+        df: DataFrame with CHR and POS columns
+        chain_file: Path to the chain file for coordinate conversion
+        n_cores: Number of CPU cores to use for parallel processing
+        
+    Returns:
+        DataFrame with updated coordinates
+    """
+    logger.info(f"Loading LiftOver chain file: {chain_file}")
+    logger.info(f"Using {n_cores} CPU cores for parallel liftover processing")
+    
+    initial_count = len(df)
+    
+    # Split dataframe into chunks for parallel processing
+    chunk_size = max(1, len(df) // n_cores)
+    chunks = [df.iloc[i:i + chunk_size] for i in range(0, len(df), chunk_size)]
+    logger.info(f"Split {initial_count} rows into {len(chunks)} chunks for parallel processing")
+    
+    # Prepare arguments for parallel processing
+    args_list = [(chunk, chain_file) for chunk in chunks]
+    
+    logger.info("Starting parallel coordinate conversion from hg19 to hg38")
+    
+    # Execute parallel liftover
+    with Pool(processes=n_cores) as pool:
+        chunk_results = pool.map(liftover_chunk, args_list)
+    
+    # Combine results from all chunks
+    all_results = []
+    for chunk_result in chunk_results:
+        all_results.extend(chunk_result)
+    
+    # Count statistics
+    failed_conversions = sum(1 for r in all_results if r['status'] == 'failed')
+    sex_chromosome_count = sum(1 for r in all_results if r['status'] == 'sex_chromosome')
+    
     # Create conversion results dataframe
-    conversion_df = pd.DataFrame(converted_positions)
+    conversion_df = pd.DataFrame(all_results)
     conversion_df.set_index('index', inplace=True)
     
     # Update original dataframe
@@ -124,7 +163,7 @@ def harmonize_alleles(df):
     return df
 
 
-def process_file(input_file, output_file, apply_liftover=False, chain_file=None):
+def process_file(input_file, output_file, apply_liftover=False, chain_file=None, n_cores=56):
     """
     Process a single summary statistics file.
     Apply allele harmonization and optionally liftover.
@@ -134,6 +173,7 @@ def process_file(input_file, output_file, apply_liftover=False, chain_file=None)
         output_file: Path to output file
         apply_liftover: Whether to apply coordinate conversion
         chain_file: Path to chain file for liftover
+        n_cores: Number of CPU cores for parallel processing
     """
     logger.info(f"Processing file: {input_file}")
     
@@ -157,7 +197,7 @@ def process_file(input_file, output_file, apply_liftover=False, chain_file=None)
         if chain_file is None:
             logger.error("Chain file required for liftover but not provided")
             raise ValueError("Chain file required for liftover")
-        df = liftover_coordinates(df, chain_file)
+        df = liftover_coordinates(df, chain_file, n_cores=n_cores)
     
     # Save output
     df.to_csv(output_file, sep='\t', index=False)
@@ -173,8 +213,14 @@ def process_file(input_file, output_file, apply_liftover=False, chain_file=None)
 def main():
     """
     Main function to harmonize alleles and coordinates across cohorts.
+    Utilizes multi-core processing for high-performance servers.
     """
     logger.info("Starting allele and coordinate harmonization for cross-ancestry meta-analysis")
+    
+    # Detect available CPU cores
+    available_cores = cpu_count()
+    n_cores = min(56, available_cores)
+    logger.info(f"Detected {available_cores} CPU cores, using {n_cores} cores for processing")
     
     # Define paths
     input_dir = Path("data/summary/harmonized_data")
@@ -218,7 +264,8 @@ def main():
             input_file=input_file,
             output_file=output_file,
             apply_liftover=needs_liftover,
-            chain_file=chain_file if needs_liftover else None
+            chain_file=chain_file if needs_liftover else None,
+            n_cores=n_cores
         )
         total_rows_processed += rows
     
