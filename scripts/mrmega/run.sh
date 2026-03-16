@@ -5,19 +5,19 @@ echo " 开始跑跨族裔 MR-MEGA (包含 PC3 和 PC2 对比)..."
 # Create output directory
 mkdir -p result/mrmega/mdd_meta
 
-# Create file list for MR-MEGA input
-FILELIST="result/mrmega/mdd_meta/filelist.txt"
-echo "data/summary/mrmega/finngen_clear.txt" > $FILELIST
-echo "data/summary/mrmega/BBJ_clear.txt" >> $FILELIST
-echo "data/summary/mrmega/PCG_UKB_clear.txt" >> $FILELIST
-echo "data/summary/mrmega/TPMI_clear.txt" >> $FILELIST
-
-echo " 文件列表已创建: $FILELIST"
+# Define input files
+INPUT1="data/summary/mrmega/finngen_clear.txt"
+INPUT2="data/summary/mrmega/BBJ_clear.txt"
+INPUT3="data/summary/mrmega/PCG_UKB_clear.txt"
+INPUT4="data/summary/mrmega/TPMI_clear.txt"
 
 echo " 正在运行 PC3 模型..."
 
 ./software/MR-MEGA_v0.2/MR-MEGA \
-  -f $FILELIST \
+  -i $INPUT1 \
+  -i $INPUT2 \
+  -i $INPUT3 \
+  -i $INPUT4 \
   --pc 3 \
   --gc \
   --name_marker MarkerName \
@@ -26,7 +26,10 @@ echo " 正在运行 PC3 模型..."
 
 echo " 正在运行 PC2 模型..."
 ./software/MR-MEGA_v0.2/MR-MEGA \
-  -f $FILELIST \
+  -i $INPUT1 \
+  -i $INPUT2 \
+  -i $INPUT3 \
+  -i $INPUT4 \
   --pc 2 \
   --gc \
   --name_marker MarkerName \
