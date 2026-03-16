@@ -12,7 +12,6 @@ Strategy:
 """
 
 import pandas as pd
-import argparse
 import sys
 
 
@@ -128,58 +127,32 @@ def define_windows(df, window_size=1000000):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Merge independent loci from EAS and EUR clumped results'
-    )
-    parser.add_argument(
-        '--eas',
-        required=True,
-        help='Path to EAS clumped file'
-    )
-    parser.add_argument(
-        '--eur',
-        required=True,
-        help='Path to EUR clumped file'
-    )
-    parser.add_argument(
-        '--output',
-        required=True,
-        help='Path to output file'
-    )
-    parser.add_argument(
-        '--distance',
-        type=int,
-        default=1000000,
-        help='Distance threshold in bp (default: 1000000 = 1 Mb)'
-    )
-    parser.add_argument(
-        '--window',
-        type=int,
-        default=1000000,
-        help='Window size in bp (default: 1000000 = 1 Mb)'
-    )
+    # Hard-coded file paths
+    eas_file = 'result/my_clumped_EAS.clumped'
+    eur_file = 'result/my_clumped_EUR.clumped'
+    output_file = 'result/merged_independent_loci.txt'
+    distance_threshold = 1000000  # 1 Mb
+    window_size = 1000000  # 1 Mb
     
-    args = parser.parse_args()
-    
-    print(f"Reading EAS file: {args.eas}")
-    print(f"Reading EUR file: {args.eur}")
+    print(f"Reading EAS file: {eas_file}")
+    print(f"Reading EUR file: {eur_file}")
     
     # Merge and sort
-    merged_df = merge_and_sort(args.eas, args.eur)
+    merged_df = merge_and_sort(eas_file, eur_file)
     print(f"Total SNPs after merging: {len(merged_df)}")
     
     # Apply greedy deduplication
-    print(f"Applying greedy deduplication (distance threshold: {args.distance} bp)...")
-    independent_df = greedy_deduplication(merged_df, distance_threshold=args.distance)
+    print(f"Applying greedy deduplication (distance threshold: {distance_threshold} bp)...")
+    independent_df = greedy_deduplication(merged_df, distance_threshold=distance_threshold)
     print(f"Independent lead SNPs identified: {len(independent_df)}")
     
     # Define windows
-    print(f"Defining genomic windows (window size: {args.window} bp)...")
-    result_df = define_windows(independent_df, window_size=args.window)
+    print(f"Defining genomic windows (window size: {window_size} bp)...")
+    result_df = define_windows(independent_df, window_size=window_size)
     
     # Save results
-    print(f"Saving results to: {args.output}")
-    result_df.to_csv(args.output, sep='\t', index=False)
+    print(f"Saving results to: {output_file}")
+    result_df.to_csv(output_file, sep='\t', index=False)
     
     # Print summary statistics
     print("\n=== Summary ===")
