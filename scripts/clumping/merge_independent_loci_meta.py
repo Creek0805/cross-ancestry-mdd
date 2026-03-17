@@ -83,28 +83,23 @@ def load_meta_results(meta_file, analysis_type):
         analysis_type: 'METAL' or 'MRMEGA'
         
     Returns:
-        DataFrame with SNP, CHR, BP, P, Effect columns
+        DataFrame with SNP, P_value, Effect_direction columns
     """
     if analysis_type == 'METAL':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName'])
-        df = df[df['MarkerName'].str.contains(':', na=False)]
-        df['CHR'] = df['MarkerName'].str.split(':').str[0].astype(str)
-        df['BP'] = df['MarkerName'].str.split(':').str[1].astype(int)
         df['SNP'] = df['MarkerName']
         df['P_value'] = df['P-value']
         df['Effect_direction'] = df['Effect'].apply(lambda x: '+' if x > 0 else '-')
-        return df[['SNP', 'CHR', 'BP', 'P_value', 'Effect_direction']]
+        return df[['SNP', 'P_value', 'Effect_direction']]
     
     elif analysis_type == 'MRMEGA':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
-        df['CHR'] = df['Chromosome'].astype(str)
-        df['BP'] = df['Position'].astype(int)
         df['SNP'] = df['MarkerName']
         df['P_value'] = df['P-value_association']
         df['Effect_direction'] = df['beta_0'].apply(lambda x: '+' if x > 0 else '-')
-        return df[['SNP', 'CHR', 'BP', 'P_value', 'Effect_direction']]
+        return df[['SNP', 'P_value', 'Effect_direction']]
     
     return pd.DataFrame()
 
@@ -143,32 +138,6 @@ def merge_nearby_loci(lead_snps_df, distance_threshold=1000000):
     
     df_sorted['Locus_ID'] = locus_ids
     return df_sorted
-
-
-def get_region_min_pvalue(meta_df, chr_val, start_bp, end_bp):
-    """
-    Get minimum p-value and effect direction in a genomic region.
-    
-    Args:
-        meta_df: DataFrame with CHR, BP, P_value, Effect_direction columns
-        chr_val: Chromosome value
-        start_bp: Start position
-        end_bp: End position
-        
-    Returns:
-        Tuple of (min_p_value, effect_direction) or (None, None)
-    """
-    region_df = meta_df[
-        (meta_df['CHR'] == str(chr_val)) &
-        (meta_df['BP'] >= start_bp) &
-        (meta_df['BP'] <= end_bp)
-    ]
-    
-    if len(region_df) == 0:
-        return None, None
-    
-    min_row = region_df.loc[region_df['P_value'].idxmin()]
-    return min_row['P_value'], min_row['Effect_direction']
 
 
 def integrate_loci(clumped_files, meta_files, output_file, logger):
@@ -234,9 +203,6 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
         
         contributing_analyses = locus_snps['Analysis'].unique().tolist()
         contributing_analyses_str = ','.join(sorted(contributing_analyses))
-        
-        region_start = max(0, min_bp - 500000)
-        region_end = max_bp + 500000
         
         locus_info = {
             'Locus_ID': locus_id,
