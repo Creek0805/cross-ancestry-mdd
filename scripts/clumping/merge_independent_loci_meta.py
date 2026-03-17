@@ -87,6 +87,8 @@ def load_meta_results(meta_file, analysis_type):
     """
     if analysis_type == 'METAL':
         df = pd.read_csv(meta_file, sep='\t')
+        df = df.dropna(subset=['MarkerName'])
+        df = df[df['MarkerName'].str.contains(':', na=False)]
         df['CHR'] = df['MarkerName'].str.split(':').str[0].astype(str)
         df['BP'] = df['MarkerName'].str.split(':').str[1].astype(int)
         df['SNP'] = df['MarkerName']
@@ -96,6 +98,7 @@ def load_meta_results(meta_file, analysis_type):
     
     elif analysis_type == 'MRMEGA':
         df = pd.read_csv(meta_file, sep='\t')
+        df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
         df['CHR'] = df['Chromosome'].astype(str)
         df['BP'] = df['Position'].astype(int)
         df['SNP'] = df['MarkerName']
