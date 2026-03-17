@@ -33,6 +33,7 @@ def setup_logging(output_dir):
 def clean_mrmega_results(input_file, output_file):
     """
     Filter MR-MEGA results to retain only rows where Comments is NA,
+    exclude MHC region (chr6:28.5-33.5MB),
     then sort by P-value_association in ascending order.
     
     Args:
@@ -57,25 +58,38 @@ def clean_mrmega_results(input_file, output_file):
     logger.info("Filtering: retaining only rows where Comments is NA")
     df_filtered = df[df['Comments'].isna()].copy()
     filtered_count = len(df_filtered)
-    removed_count = raw_count - filtered_count
-    logger.info(f"Filtered out {removed_count} rows with non-NA Comments")
-    logger.info(f"Retained {filtered_count} rows")
+    removed_comments = raw_count - filtered_count
+    logger.info(f"Filtered out {removed_comments} rows with non-NA Comments")
+    logger.info(f"Retained {filtered_count} rows after Comments filtering")
     
     if filtered_count == 0:
-        logger.warning("No rows remain after filtering. Output file will be empty except header.")
+        logger.warning("No rows remain after Comments filtering. Output file will be empty except header.")
         df_filtered.to_csv(output_path, sep='\t', index=False)
         logger.info(f"Empty result saved to {output_path}")
         return
     
+    logger.info("Filtering: excluding MHC region (chr6:28500000-33500000)")
+    mhc_mask = (df_filtered['Chromosome'] == 6) & (df_filtered['Position'] >= 28500000) & (df_filtered['Position'] <= 33500000)
+    df_no_mhc = df_filtered[~mhc_mask].copy()
+    removed_mhc = filtered_count - len(df_no_mhc)
+    logger.info(f"Filtered out {removed_mhc} rows in MHC region")
+    logger.info(f"Retained {len(df_no_mhc)} rows after MHC exclusion")
+    
+    if len(df_no_mhc) == 0:
+        logger.warning("No rows remain after MHC exclusion. Output file will be empty except header.")
+        df_no_mhc.to_csv(output_path, sep='\t', index=False)
+        logger.info(f"Empty result saved to {output_path}")
+        return
+    
     logger.info("Sorting by P-value_association in ascending order")
-    df_sorted = df_filtered.sort_values(by='P-value_association', ascending=True)
+    df_sorted = df_no_mhc.sort_values(by='P-value_association', ascending=True)
     logger.info(f"Sorting completed. Final dataset contains {len(df_sorted)} rows")
     
     logger.info(f"Writing cleaned results to {output_path}")
     df_sorted.to_csv(output_path, sep='\t', index=False)
     
     logger.info("Pipeline completed successfully")
-    logger.info(f"Summary: {raw_count} raw rows -> {removed_count} removed -> {filtered_count} retained and sorted")
+    logger.info(f"Summary: {raw_count} raw rows -> {removed_comments} removed (Comments) -> {removed_mhc} removed (MHC) -> {len(df_sorted)} retained and sorted")
 
 
 def main():
