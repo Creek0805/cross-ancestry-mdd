@@ -247,43 +247,39 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name):
     return snp_string, p_string
 
 
-def find_proxy_snp(index_snp_name, chr_val, bp_pos, meta_data_df, ref_panel_prefix, plink_bin, r2_threshold=0.9, window_kb=500, logger=None):
+def batch_calculate_ld(index_snps, ref_panel_prefix, plink_bin, r2_threshold=0.9, window_kb=500, logger=None):
     """
-    Find proxy SNP in high LD with index SNP using 1000G reference panel.
-    
-    Strategy:
-    1. Use PLINK --r2 to calculate LD between index SNP and nearby variants
-    2. Filter proxy SNPs with r2 > threshold
-    3. Among proxies present in META results, select the one with smallest P-value
+    Batch calculate LD for multiple index SNPs using PLINK.
     
     Args:
-        index_snp_name: rsID of index SNP
-        chr_val: Chromosome
-        bp_pos: Base pair position
-        meta_data_df: DataFrame of META results with SNP, P_value, BETA columns
-        ref_panel_prefix: Path prefix to reference panel (bed/bim/fam)
+        index_snps: List of index SNP rsIDs
+        ref_panel_prefix: Path prefix to reference panel
         plink_bin: Path to PLINK executable
-        r2_threshold: Minimum r2 for proxy (default 0.9)
-        window_kb: LD calculation window in kb (default 500)
+        r2_threshold: Minimum r2 threshold
+        window_kb: LD calculation window in kb
         logger: Logger instance
         
     Returns:
-        Dict with keys: proxy_snp, proxy_r2, proxy_p, proxy_beta (or None if no proxy found)
+        DataFrame with columns: SNP_A, SNP_B, R2 (or None if failed)
     """
+    if len(index_snps) == 0:
+        return None
+    
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir_path = Path(tmpdir)
         
-        snp_file = tmpdir_path / 'index_snp.txt'
-        with open(snp_file, 'w') as f:
-            f.write(f'{index_snp_name}\n')
+        snp_list_file = tmpdir_path / 'index_snps.txt'
+        with open(snp_list_file, 'w') as f:
+            for snp in index_snps:
+                f.write(f'{snp}\n')
         
-        output_prefix = tmpdir_path / 'ld_output'
+        output_prefix = tmpdir_path / 'ld_batch'
         
         cmd = [
             plink_bin,
             '--bfile', str(ref_panel_prefix),
             '--r2',
-            '--ld-snp', index_snp_name,
+            '--ld-snp-list', str(snp_list_file),
             '--ld-window-kb', str(window_kb),
             '--ld-window', '99999',
             '--ld-window-r2', str(r2_threshold),
@@ -291,56 +287,83 @@ def find_proxy_snp(index_snp_name, chr_val, bp_pos, meta_data_df, ref_panel_pref
         ]
         
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if logger:
+                logger.info(f"Running batch LD calculation for {len(index_snps)} index SNPs")
+            
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
             
             if result.returncode != 0:
                 if logger:
-                    logger.debug(f"PLINK LD calculation failed for {index_snp_name}: {result.stderr}")
+                    logger.warning(f"Batch PLINK LD calculation failed: {result.stderr}")
                 return None
             
             ld_file = output_prefix.with_suffix('.ld')
             
             if not ld_file.exists():
                 if logger:
-                    logger.debug(f"No LD file generated for {index_snp_name}, SNP may not exist in reference panel")
+                    logger.warning("No LD file generated from batch calculation")
                 return None
             
-            ld_df = pd.read_csv(ld_file, delim_whitespace=True)
+            ld_df = pd.read_csv(ld_file, sep=r'\s+')
             
-            if len(ld_df) == 0:
-                if logger:
-                    logger.debug(f"No proxy SNPs with r2 > {r2_threshold} found for {index_snp_name}")
-                return None
+            if logger:
+                logger.info(f"Successfully calculated LD, found {len(ld_df)} pairs above r2 threshold")
             
-            ld_df = ld_df[ld_df['SNP_B'] != index_snp_name]
-            
-            if len(ld_df) == 0:
-                return None
-            
-            proxy_candidates = ld_df.merge(meta_data_df, left_on='SNP_B', right_on='SNP', how='inner')
-            
-            if len(proxy_candidates) == 0:
-                if logger:
-                    logger.debug(f"No proxy SNPs found in META results for {index_snp_name}")
-                return None
-            
-            best_proxy = proxy_candidates.loc[proxy_candidates['P_value'].idxmin()]
-            
-            return {
-                'proxy_snp': best_proxy['SNP_B'],
-                'proxy_r2': best_proxy['R2'],
-                'proxy_p': best_proxy['P_value'],
-                'proxy_beta': best_proxy['BETA']
-            }
+            return ld_df
             
         except subprocess.TimeoutExpired:
             if logger:
-                logger.warning(f"PLINK LD calculation timeout for {index_snp_name}")
+                logger.warning("Batch PLINK LD calculation timeout")
             return None
         except Exception as e:
             if logger:
-                logger.warning(f"Error finding proxy for {index_snp_name}: {str(e)}")
+                logger.warning(f"Error in batch LD calculation: {str(e)}")
             return None
+
+
+def find_proxy_from_ld(index_snp_name, ld_df, meta_data_df, logger=None):
+    """
+    Find proxy SNP from pre-calculated LD results.
+    
+    Args:
+        index_snp_name: rsID of index SNP
+        ld_df: DataFrame with LD results (SNP_A, SNP_B, R2)
+        meta_data_df: DataFrame of META results
+        logger: Logger instance
+        
+    Returns:
+        Dict with proxy_snp, proxy_r2, proxy_p, proxy_beta (or None)
+    """
+    if ld_df is None or len(ld_df) == 0:
+        return None
+    
+    snp_ld = ld_df[ld_df['SNP_A'] == index_snp_name].copy()
+    
+    if len(snp_ld) == 0:
+        if logger:
+            logger.debug(f"No LD information found for {index_snp_name}")
+        return None
+    
+    snp_ld = snp_ld[snp_ld['SNP_B'] != index_snp_name]
+    
+    if len(snp_ld) == 0:
+        return None
+    
+    proxy_candidates = snp_ld.merge(meta_data_df, left_on='SNP_B', right_on='SNP', how='inner')
+    
+    if len(proxy_candidates) == 0:
+        if logger:
+            logger.debug(f"No proxy SNPs found in META results for {index_snp_name}")
+        return None
+    
+    best_proxy = proxy_candidates.loc[proxy_candidates['P_value'].idxmin()]
+    
+    return {
+        'proxy_snp': best_proxy['SNP_B'],
+        'proxy_r2': best_proxy['R2'],
+        'proxy_p': best_proxy['P_value'],
+        'proxy_beta': best_proxy['BETA']
+    }
 
 
 def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger):
@@ -400,7 +423,52 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
             meta_data[analysis_name] = load_meta_results(meta_file, 'MRMEGA')
         logger.info(f"Loaded {len(meta_data[analysis_name])} variants from {analysis_name}")
     
-    logger.info("Step 5: Selecting index SNPs and performing statistics look-up for each locus")
+    logger.info("Step 5: First-pass statistics look-up to identify missing index SNPs")
+    
+    missing_snps_by_analysis = {
+        'EUR': set(),
+        'CROSS': set(),
+        'MRMEGA': set()
+    }
+    
+    index_snps_by_locus = {}
+    
+    for locus_id in sorted(merged_loci['Locus_ID'].unique()):
+        locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
+        index_snp = select_index_snp(locus_snps)
+        index_snp_name = index_snp['SNP']
+        index_snps_by_locus[locus_id] = index_snp_name
+        
+        for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
+            if analysis_name in meta_data:
+                snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
+                if len(snp_stats) == 0:
+                    missing_snps_by_analysis[analysis_name].add(index_snp_name)
+    
+    total_missing = sum(len(snps) for snps in missing_snps_by_analysis.values())
+    logger.info(f"Found {total_missing} missing index SNPs across all analyses")
+    for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
+        logger.info(f"  {analysis_name}: {len(missing_snps_by_analysis[analysis_name])} missing")
+    
+    logger.info("Step 6: Batch calculating LD for missing index SNPs")
+    all_missing_snps = set()
+    for snps in missing_snps_by_analysis.values():
+        all_missing_snps.update(snps)
+    
+    ld_results = None
+    if len(all_missing_snps) > 0:
+        ld_results = batch_calculate_ld(
+            index_snps=list(all_missing_snps),
+            ref_panel_prefix=ref_panel_prefix,
+            plink_bin=plink_bin,
+            r2_threshold=0.9,
+            window_kb=500,
+            logger=logger
+        )
+    else:
+        logger.info("No missing index SNPs, skipping LD calculation")
+    
+    logger.info("Step 7: Generating final locus summary with proxy SNPs")
     locus_summary = []
     
     lookup_diagnostics = {
@@ -451,17 +519,12 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
                     locus_info[f'{analysis_name}_Proxy_R2'] = 'NA'
                     lookup_diagnostics[analysis_name]['found'] += 1
                 else:
-                    logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name}, searching for proxy SNP")
+                    logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name}, searching for proxy")
                     
-                    proxy_result = find_proxy_snp(
+                    proxy_result = find_proxy_from_ld(
                         index_snp_name=index_snp_name,
-                        chr_val=chr_val,
-                        bp_pos=index_snp_bp,
+                        ld_df=ld_results,
                         meta_data_df=meta_data[analysis_name],
-                        ref_panel_prefix=ref_panel_prefix,
-                        plink_bin=plink_bin,
-                        r2_threshold=0.9,
-                        window_kb=500,
                         logger=logger
                     )
                     
