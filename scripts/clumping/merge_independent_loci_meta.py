@@ -198,16 +198,17 @@ def greedy_merge_loci(lead_snps_df, logger):
     return df_sorted
 
 
-def select_index_snp(locus_snps_df):
+def select_index_snp(locus_snps_df, meta_data):
     """
     Select the index SNP for a locus.
     
     Selection priority:
-    1. If CROSS analysis SNPs present, select the one with smallest CROSS P-value
-    2. Otherwise, select the SNP with smallest P-value across all analyses
+    1. If CROSS analysis SNPs present, select the one with smallest CROSS P-value from META results
+    2. Otherwise, select the SNP with smallest P-value from META results across all analyses
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
+        meta_data: Dict of analysis_name: META results DataFrame
         
     Returns:
         Series representing the index SNP
@@ -215,20 +216,51 @@ def select_index_snp(locus_snps_df):
     cross_snps = locus_snps_df[locus_snps_df['Analysis'] == 'CROSS']
     
     if len(cross_snps) > 0:
+        if 'CROSS' in meta_data:
+            cross_snps_with_p = cross_snps.merge(
+                meta_data['CROSS'][['SNP', 'P_value']], 
+                on='SNP', 
+                how='left'
+            )
+            valid_cross = cross_snps_with_p.dropna(subset=['P_value'])
+            if len(valid_cross) > 0:
+                index_snp = valid_cross.loc[valid_cross['P_value'].idxmin()]
+                return locus_snps_df[locus_snps_df['SNP'] == index_snp['SNP']].iloc[0]
         index_snp = cross_snps.loc[cross_snps['P'].idxmin()]
     else:
-        index_snp = locus_snps_df.loc[locus_snps_df['P'].idxmin()]
+        locus_snps_with_p = locus_snps_df.copy()
+        min_p_value = float('inf')
+        best_snp = None
+        
+        for _, snp_row in locus_snps_df.iterrows():
+            analysis = snp_row['Analysis']
+            snp_name = snp_row['SNP']
+            
+            if analysis in meta_data:
+                snp_meta = meta_data[analysis][meta_data[analysis]['SNP'] == snp_name]
+                if len(snp_meta) > 0:
+                    p_val = snp_meta['P_value'].iloc[0]
+                    if p_val < min_p_value:
+                        min_p_value = p_val
+                        best_snp = snp_row
+        
+        if best_snp is not None:
+            index_snp = best_snp
+        else:
+            index_snp = locus_snps_df.loc[locus_snps_df['P'].idxmin()]
     
     return index_snp
 
 
-def get_lead_snps_by_analysis(locus_snps_df, analysis_name):
+def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_data_df):
     """
     Extract lead SNPs and their P-values for a specific analysis within a locus.
+    P-values are retrieved from META results, not clumping results.
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
         analysis_name: Name of the analysis (EUR, CROSS, MRMEGA)
+        meta_data_df: DataFrame of META results for this analysis
         
     Returns:
         Tuple of (SNP_string, P_string) where multiple values are separated by semicolons
@@ -238,10 +270,22 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name):
     if len(analysis_snps) == 0:
         return 'NA', 'NA'
     
-    analysis_snps_sorted = analysis_snps.sort_values('P')
+    snp_p_pairs = []
     
-    snp_list = analysis_snps_sorted['SNP'].tolist()
-    p_list = analysis_snps_sorted['P'].tolist()
+    for _, snp_row in analysis_snps.iterrows():
+        snp_name = snp_row['SNP']
+        snp_meta = meta_data_df[meta_data_df['SNP'] == snp_name]
+        
+        if len(snp_meta) > 0:
+            p_value = snp_meta['P_value'].iloc[0]
+            snp_p_pairs.append((snp_name, p_value))
+        else:
+            snp_p_pairs.append((snp_name, snp_row['P']))
+    
+    snp_p_pairs_sorted = sorted(snp_p_pairs, key=lambda x: x[1])
+    
+    snp_list = [pair[0] for pair in snp_p_pairs_sorted]
+    p_list = [pair[1] for pair in snp_p_pairs_sorted]
     
     snp_string = ';'.join(snp_list)
     p_string = ';'.join([f'{p:.3e}' for p in p_list])
@@ -432,7 +476,7 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
     all_index_snps = set()
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
         locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
-        index_snp = select_index_snp(locus_snps)
+        index_snp = select_index_snp(locus_snps, meta_data)
         all_index_snps.add(index_snp['SNP'])
     
     logger.info(f"Total {len(all_index_snps)} unique index SNPs identified")
@@ -491,7 +535,7 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
         contributing_analyses = locus_snps['Analysis'].unique().tolist()
         contributing_analyses_str = ','.join(sorted(contributing_analyses))
         
-        index_snp = select_index_snp(locus_snps)
+        index_snp = select_index_snp(locus_snps, meta_data)
         index_snp_name = index_snp['SNP']
         index_snp_bp = index_snp['BP']
         index_snp_source = index_snp['Analysis']
@@ -510,7 +554,11 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
         logger.debug(f"{locus_id}: Index SNP = {index_snp_name} (from {index_snp_source}), Contributing = {contributing_analyses_str}")
         
         for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
-            lead_snps_str, lead_p_str = get_lead_snps_by_analysis(locus_snps, analysis_name)
+            if analysis_name in meta_data:
+                lead_snps_str, lead_p_str = get_lead_snps_by_analysis(locus_snps, analysis_name, meta_data[analysis_name])
+            else:
+                lead_snps_str, lead_p_str = 'NA', 'NA'
+            
             locus_info[f'{analysis_name}_LeadSNPs'] = lead_snps_str
             locus_info[f'{analysis_name}_LeadSNPs_P'] = lead_p_str
             
