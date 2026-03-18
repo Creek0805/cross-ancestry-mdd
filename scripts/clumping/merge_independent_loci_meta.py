@@ -2,6 +2,8 @@ import pandas as pd
 import logging
 from pathlib import Path
 from datetime import datetime
+import subprocess
+import tempfile
 
 
 def setup_logging(output_dir):
@@ -245,7 +247,103 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name):
     return snp_string, p_string
 
 
-def integrate_loci(clumped_files, meta_files, output_file, logger):
+def find_proxy_snp(index_snp_name, chr_val, bp_pos, meta_data_df, ref_panel_prefix, plink_bin, r2_threshold=0.9, window_kb=500, logger=None):
+    """
+    Find proxy SNP in high LD with index SNP using 1000G reference panel.
+    
+    Strategy:
+    1. Use PLINK --r2 to calculate LD between index SNP and nearby variants
+    2. Filter proxy SNPs with r2 > threshold
+    3. Among proxies present in META results, select the one with smallest P-value
+    
+    Args:
+        index_snp_name: rsID of index SNP
+        chr_val: Chromosome
+        bp_pos: Base pair position
+        meta_data_df: DataFrame of META results with SNP, P_value, BETA columns
+        ref_panel_prefix: Path prefix to reference panel (bed/bim/fam)
+        plink_bin: Path to PLINK executable
+        r2_threshold: Minimum r2 for proxy (default 0.9)
+        window_kb: LD calculation window in kb (default 500)
+        logger: Logger instance
+        
+    Returns:
+        Dict with keys: proxy_snp, proxy_r2, proxy_p, proxy_beta (or None if no proxy found)
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        
+        snp_file = tmpdir_path / 'index_snp.txt'
+        with open(snp_file, 'w') as f:
+            f.write(f'{index_snp_name}\n')
+        
+        output_prefix = tmpdir_path / 'ld_output'
+        
+        cmd = [
+            plink_bin,
+            '--bfile', str(ref_panel_prefix),
+            '--r2',
+            '--ld-snp', index_snp_name,
+            '--ld-window-kb', str(window_kb),
+            '--ld-window', '99999',
+            '--ld-window-r2', str(r2_threshold),
+            '--out', str(output_prefix)
+        ]
+        
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            
+            if result.returncode != 0:
+                if logger:
+                    logger.debug(f"PLINK LD calculation failed for {index_snp_name}: {result.stderr}")
+                return None
+            
+            ld_file = output_prefix.with_suffix('.ld')
+            
+            if not ld_file.exists():
+                if logger:
+                    logger.debug(f"No LD file generated for {index_snp_name}, SNP may not exist in reference panel")
+                return None
+            
+            ld_df = pd.read_csv(ld_file, delim_whitespace=True)
+            
+            if len(ld_df) == 0:
+                if logger:
+                    logger.debug(f"No proxy SNPs with r2 > {r2_threshold} found for {index_snp_name}")
+                return None
+            
+            ld_df = ld_df[ld_df['SNP_B'] != index_snp_name]
+            
+            if len(ld_df) == 0:
+                return None
+            
+            proxy_candidates = ld_df.merge(meta_data_df, left_on='SNP_B', right_on='SNP', how='inner')
+            
+            if len(proxy_candidates) == 0:
+                if logger:
+                    logger.debug(f"No proxy SNPs found in META results for {index_snp_name}")
+                return None
+            
+            best_proxy = proxy_candidates.loc[proxy_candidates['P_value'].idxmin()]
+            
+            return {
+                'proxy_snp': best_proxy['SNP_B'],
+                'proxy_r2': best_proxy['R2'],
+                'proxy_p': best_proxy['P_value'],
+                'proxy_beta': best_proxy['BETA']
+            }
+            
+        except subprocess.TimeoutExpired:
+            if logger:
+                logger.warning(f"PLINK LD calculation timeout for {index_snp_name}")
+            return None
+        except Exception as e:
+            if logger:
+                logger.warning(f"Error finding proxy for {index_snp_name}: {str(e)}")
+            return None
+
+
+def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger):
     """
     Integrate lead SNPs from multiple analyses into independent loci using greedy merge.
     
@@ -253,6 +351,8 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
         clumped_files: Dict of analysis_name: clumped_file_path
         meta_files: Dict of analysis_name: meta_result_file_path
         output_file: Path to output file
+        ref_panel_prefix: Path prefix to 1000G reference panel
+        plink_bin: Path to PLINK executable
         logger: Logger instance
     """
     logger.info("Step 1: Loading lead SNPs from clumping results")
@@ -304,9 +404,9 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     locus_summary = []
     
     lookup_diagnostics = {
-        'EUR': {'found': 0, 'missing': 0},
-        'CROSS': {'found': 0, 'missing': 0},
-        'MRMEGA': {'found': 0, 'missing': 0}
+        'EUR': {'found': 0, 'missing': 0, 'proxy_used': 0},
+        'CROSS': {'found': 0, 'missing': 0, 'proxy_used': 0},
+        'MRMEGA': {'found': 0, 'missing': 0, 'proxy_used': 0}
     }
     
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
@@ -338,25 +438,53 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
         logger.debug(f"{locus_id}: Index SNP = {index_snp_name} (from {index_snp_source}), Contributing = {contributing_analyses_str}")
         
         for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
-            eur_lead_snps, eur_lead_p = get_lead_snps_by_analysis(locus_snps, analysis_name)
-            locus_info[f'{analysis_name}_LeadSNPs'] = eur_lead_snps
-            locus_info[f'{analysis_name}_LeadSNPs_P'] = eur_lead_p
+            lead_snps_str, lead_p_str = get_lead_snps_by_analysis(locus_snps, analysis_name)
+            locus_info[f'{analysis_name}_LeadSNPs'] = lead_snps_str
+            locus_info[f'{analysis_name}_LeadSNPs_P'] = lead_p_str
             
             if analysis_name in meta_data:
                 snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
                 if len(snp_stats) > 0:
                     locus_info[f'{analysis_name}_P'] = snp_stats['P_value'].iloc[0]
                     locus_info[f'{analysis_name}_BETA'] = snp_stats['BETA'].iloc[0]
+                    locus_info[f'{analysis_name}_Proxy_SNP'] = 'NA'
+                    locus_info[f'{analysis_name}_Proxy_R2'] = 'NA'
                     lookup_diagnostics[analysis_name]['found'] += 1
                 else:
-                    locus_info[f'{analysis_name}_P'] = 'NA'
-                    locus_info[f'{analysis_name}_BETA'] = 'NA'
-                    lookup_diagnostics[analysis_name]['missing'] += 1
-                    if analysis_name in contributing_analyses:
-                        logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name} META results, but {analysis_name} contributed to this locus")
+                    logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name}, searching for proxy SNP")
+                    
+                    proxy_result = find_proxy_snp(
+                        index_snp_name=index_snp_name,
+                        chr_val=chr_val,
+                        bp_pos=index_snp_bp,
+                        meta_data_df=meta_data[analysis_name],
+                        ref_panel_prefix=ref_panel_prefix,
+                        plink_bin=plink_bin,
+                        r2_threshold=0.9,
+                        window_kb=500,
+                        logger=logger
+                    )
+                    
+                    if proxy_result:
+                        locus_info[f'{analysis_name}_P'] = proxy_result['proxy_p']
+                        locus_info[f'{analysis_name}_BETA'] = proxy_result['proxy_beta']
+                        locus_info[f'{analysis_name}_Proxy_SNP'] = proxy_result['proxy_snp']
+                        locus_info[f'{analysis_name}_Proxy_R2'] = proxy_result['proxy_r2']
+                        lookup_diagnostics[analysis_name]['proxy_used'] += 1
+                        logger.debug(f"{locus_id}: Using proxy SNP {proxy_result['proxy_snp']} (r2={proxy_result['proxy_r2']:.3f}) for {analysis_name}")
+                    else:
+                        locus_info[f'{analysis_name}_P'] = 'NA'
+                        locus_info[f'{analysis_name}_BETA'] = 'NA'
+                        locus_info[f'{analysis_name}_Proxy_SNP'] = 'NA'
+                        locus_info[f'{analysis_name}_Proxy_R2'] = 'NA'
+                        lookup_diagnostics[analysis_name]['missing'] += 1
+                        if analysis_name in contributing_analyses:
+                            logger.debug(f"{locus_id}: No proxy found for {index_snp_name} in {analysis_name}")
             else:
                 locus_info[f'{analysis_name}_P'] = 'NA'
                 locus_info[f'{analysis_name}_BETA'] = 'NA'
+                locus_info[f'{analysis_name}_Proxy_SNP'] = 'NA'
+                locus_info[f'{analysis_name}_Proxy_R2'] = 'NA'
         
         locus_summary.append(locus_info)
     
@@ -365,9 +493,9 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     column_order = [
         'Locus_ID', 'CHR', 'Start_BP', 'End_BP', 'Index_SNP', 'Index_BP', 
         'N_LeadSNPs', 'Contributing_Analyses',
-        'EUR_LeadSNPs', 'EUR_LeadSNPs_P', 'EUR_P', 'EUR_BETA',
-        'CROSS_LeadSNPs', 'CROSS_LeadSNPs_P', 'CROSS_P', 'CROSS_BETA',
-        'MRMEGA_LeadSNPs', 'MRMEGA_LeadSNPs_P', 'MRMEGA_P', 'MRMEGA_BETA'
+        'EUR_LeadSNPs', 'EUR_LeadSNPs_P', 'EUR_P', 'EUR_BETA', 'EUR_Proxy_SNP', 'EUR_Proxy_R2',
+        'CROSS_LeadSNPs', 'CROSS_LeadSNPs_P', 'CROSS_P', 'CROSS_BETA', 'CROSS_Proxy_SNP', 'CROSS_Proxy_R2',
+        'MRMEGA_LeadSNPs', 'MRMEGA_LeadSNPs_P', 'MRMEGA_P', 'MRMEGA_BETA', 'MRMEGA_Proxy_SNP', 'MRMEGA_Proxy_R2'
     ]
     summary_df = summary_df[column_order]
     
@@ -378,9 +506,10 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     logger.info("Statistics look-up diagnostics:")
     for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
         found = lookup_diagnostics[analysis_name]['found']
+        proxy = lookup_diagnostics[analysis_name]['proxy_used']
         missing = lookup_diagnostics[analysis_name]['missing']
-        total = found + missing
-        logger.info(f"  {analysis_name}: {found}/{total} Index SNPs found in META results ({missing} missing)")
+        total = found + proxy + missing
+        logger.info(f"  {analysis_name}: {found} direct, {proxy} proxy, {missing} missing (total {total})")
     
     logger.info("Locus integration completed")
     logger.info(f"Summary: {len(combined_leads)} lead SNPs merged into {n_loci} independent loci")
@@ -413,7 +542,10 @@ def main():
     
     output_file = output_dir / 'independent_loci_summary.tsv'
     
-    integrate_loci(clumped_files, meta_files, output_file, logger)
+    ref_panel_prefix = Path('ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped')
+    plink_bin = 'plink'
+    
+    integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger)
     
     logger.info("Pipeline completed successfully")
 
