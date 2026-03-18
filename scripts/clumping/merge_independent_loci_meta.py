@@ -218,6 +218,33 @@ def select_index_snp(locus_snps_df):
     return index_snp
 
 
+def get_lead_snps_by_analysis(locus_snps_df, analysis_name):
+    """
+    Extract lead SNPs and their P-values for a specific analysis within a locus.
+    
+    Args:
+        locus_snps_df: DataFrame containing all SNPs in a locus
+        analysis_name: Name of the analysis (EUR, CROSS, MRMEGA)
+        
+    Returns:
+        Tuple of (SNP_string, P_string) where multiple values are separated by semicolons
+    """
+    analysis_snps = locus_snps_df[locus_snps_df['Analysis'] == analysis_name]
+    
+    if len(analysis_snps) == 0:
+        return 'NA', 'NA'
+    
+    analysis_snps_sorted = analysis_snps.sort_values('P')
+    
+    snp_list = analysis_snps_sorted['SNP'].tolist()
+    p_list = analysis_snps_sorted['P'].tolist()
+    
+    snp_string = ';'.join(snp_list)
+    p_string = ';'.join([f'{p:.3e}' for p in p_list])
+    
+    return snp_string, p_string
+
+
 def integrate_loci(clumped_files, meta_files, output_file, logger):
     """
     Integrate lead SNPs from multiple analyses into independent loci using greedy merge.
@@ -311,6 +338,10 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
         logger.debug(f"{locus_id}: Index SNP = {index_snp_name} (from {index_snp_source}), Contributing = {contributing_analyses_str}")
         
         for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
+            eur_lead_snps, eur_lead_p = get_lead_snps_by_analysis(locus_snps, analysis_name)
+            locus_info[f'{analysis_name}_LeadSNPs'] = eur_lead_snps
+            locus_info[f'{analysis_name}_LeadSNPs_P'] = eur_lead_p
+            
             if analysis_name in meta_data:
                 snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
                 if len(snp_stats) > 0:
@@ -334,7 +365,9 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     column_order = [
         'Locus_ID', 'CHR', 'Start_BP', 'End_BP', 'Index_SNP', 'Index_BP', 
         'N_LeadSNPs', 'Contributing_Analyses',
-        'EUR_P', 'EUR_BETA', 'CROSS_P', 'CROSS_BETA', 'MRMEGA_P', 'MRMEGA_BETA'
+        'EUR_LeadSNPs', 'EUR_LeadSNPs_P', 'EUR_P', 'EUR_BETA',
+        'CROSS_LeadSNPs', 'CROSS_LeadSNPs_P', 'CROSS_P', 'CROSS_BETA',
+        'MRMEGA_LeadSNPs', 'MRMEGA_LeadSNPs_P', 'MRMEGA_P', 'MRMEGA_BETA'
     ]
     summary_df = summary_df[column_order]
     
