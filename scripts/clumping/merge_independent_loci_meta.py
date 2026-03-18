@@ -4,6 +4,8 @@ from pathlib import Path
 from datetime import datetime
 import subprocess
 import tempfile
+from multiprocessing import Pool, Manager
+from functools import partial
 
 
 def setup_logging(output_dir):
@@ -108,6 +110,24 @@ def load_meta_results(meta_file, analysis_type):
     return pd.DataFrame()
 
 
+def build_meta_index(meta_data_dict):
+    """
+    Build hash index for fast SNP lookup in meta results.
+    
+    Args:
+        meta_data_dict: Dict of analysis_name: meta_results_DataFrame
+        
+    Returns:
+        Dict of analysis_name: dict(SNP: row_dict)
+    """
+    meta_index = {}
+    
+    for analysis_name, meta_df in meta_data_dict.items():
+        meta_index[analysis_name] = meta_df.set_index('SNP').to_dict('index')
+    
+    return meta_index
+
+
 def initialize_windows(lead_snps_df, window_size=250000):
     """
     Initialize genomic windows for each lead SNP.
@@ -198,9 +218,9 @@ def greedy_merge_loci(lead_snps_df, logger):
     return df_sorted
 
 
-def select_index_snp(locus_snps_df, meta_data):
+def select_index_snp(locus_snps_df, meta_index):
     """
-    Select the index SNP for a locus.
+    Select the index SNP for a locus using pre-built index.
     
     Selection priority:
     1. If CROSS analysis SNPs present, select the one with smallest CROSS P-value from META results
@@ -208,7 +228,7 @@ def select_index_snp(locus_snps_df, meta_data):
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
-        meta_data: Dict of analysis_name: META results DataFrame
+        meta_index: Dict of analysis_name: dict(SNP: stats_dict)
         
     Returns:
         Series representing the index SNP
@@ -216,19 +236,23 @@ def select_index_snp(locus_snps_df, meta_data):
     cross_snps = locus_snps_df[locus_snps_df['Analysis'] == 'CROSS']
     
     if len(cross_snps) > 0:
-        if 'CROSS' in meta_data:
-            cross_snps_with_p = cross_snps.merge(
-                meta_data['CROSS'][['SNP', 'P_value']], 
-                on='SNP', 
-                how='left'
-            )
-            valid_cross = cross_snps_with_p.dropna(subset=['P_value'])
-            if len(valid_cross) > 0:
-                index_snp = valid_cross.loc[valid_cross['P_value'].idxmin()]
-                return locus_snps_df[locus_snps_df['SNP'] == index_snp['SNP']].iloc[0]
+        if 'CROSS' in meta_index:
+            min_p = float('inf')
+            best_snp = None
+            
+            for _, snp_row in cross_snps.iterrows():
+                snp_name = snp_row['SNP']
+                if snp_name in meta_index['CROSS']:
+                    p_val = meta_index['CROSS'][snp_name]['P_value']
+                    if p_val < min_p:
+                        min_p = p_val
+                        best_snp = snp_row
+            
+            if best_snp is not None:
+                return best_snp
+        
         index_snp = cross_snps.loc[cross_snps['P'].idxmin()]
     else:
-        locus_snps_with_p = locus_snps_df.copy()
         min_p_value = float('inf')
         best_snp = None
         
@@ -236,13 +260,11 @@ def select_index_snp(locus_snps_df, meta_data):
             analysis = snp_row['Analysis']
             snp_name = snp_row['SNP']
             
-            if analysis in meta_data:
-                snp_meta = meta_data[analysis][meta_data[analysis]['SNP'] == snp_name]
-                if len(snp_meta) > 0:
-                    p_val = snp_meta['P_value'].iloc[0]
-                    if p_val < min_p_value:
-                        min_p_value = p_val
-                        best_snp = snp_row
+            if analysis in meta_index and snp_name in meta_index[analysis]:
+                p_val = meta_index[analysis][snp_name]['P_value']
+                if p_val < min_p_value:
+                    min_p_value = p_val
+                    best_snp = snp_row
         
         if best_snp is not None:
             index_snp = best_snp
@@ -252,15 +274,14 @@ def select_index_snp(locus_snps_df, meta_data):
     return index_snp
 
 
-def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_data_df):
+def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_index_analysis):
     """
-    Extract lead SNPs and their P-values for a specific analysis within a locus.
-    P-values are retrieved from META results, not clumping results.
+    Extract lead SNPs and their P-values for a specific analysis within a locus using index.
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
         analysis_name: Name of the analysis (EUR, CROSS, MRMEGA)
-        meta_data_df: DataFrame of META results for this analysis
+        meta_index_analysis: Dict of SNP: stats_dict for this analysis
         
     Returns:
         Tuple of (SNP_string, P_string) where multiple values are separated by semicolons
@@ -274,10 +295,9 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_data_df):
     
     for _, snp_row in analysis_snps.iterrows():
         snp_name = snp_row['SNP']
-        snp_meta = meta_data_df[meta_data_df['SNP'] == snp_name]
         
-        if len(snp_meta) > 0:
-            p_value = snp_meta['P_value'].iloc[0]
+        if snp_name in meta_index_analysis:
+            p_value = meta_index_analysis[snp_name]['P_value']
             snp_p_pairs.append((snp_name, p_value))
         else:
             snp_p_pairs.append((snp_name, snp_row['P']))
@@ -367,56 +387,181 @@ def batch_calculate_ld(index_snps, ref_panel_prefix, plink_bin, r2_threshold=0.9
             return None
 
 
-def find_proxy_from_ld(index_snp_name, ld_df, meta_data_df, logger=None):
+def build_ld_index(ld_df):
     """
-    Find proxy SNP from pre-calculated LD results for MRMEGA.
+    Build hash index for LD results to accelerate proxy search.
+    
+    Args:
+        ld_df: DataFrame with SNP_A, SNP_B, R2 columns
+        
+    Returns:
+        Dict of SNP_A: list of (SNP_B, R2) tuples
+    """
+    if ld_df is None or len(ld_df) == 0:
+        return {}
+    
+    ld_index = {}
+    
+    for _, row in ld_df.iterrows():
+        snp_a = row['SNP_A']
+        snp_b = row['SNP_B']
+        r2 = row['R2']
+        
+        if snp_a not in ld_index:
+            ld_index[snp_a] = []
+        
+        ld_index[snp_a].append((snp_b, r2))
+    
+    return ld_index
+
+
+def find_proxy_from_ld_index(index_snp_name, ld_index, meta_index_mrmega):
+    """
+    Find proxy SNP from pre-built LD index for MRMEGA.
     
     Args:
         index_snp_name: rsID of index SNP
-        ld_df: DataFrame with LD results (SNP_A, SNP_B, R2)
-        meta_data_df: DataFrame of MRMEGA results with heterogeneity columns
-        logger: Logger instance
+        ld_index: Dict of SNP_A: list of (SNP_B, R2) tuples
+        meta_index_mrmega: Dict of SNP: stats_dict for MRMEGA
         
     Returns:
         Dict with proxy_snp, proxy_r2, proxy_p, proxy_beta, proxy_p_ancestry_het, proxy_p_residual_het (or None)
     """
-    if ld_df is None or len(ld_df) == 0:
+    if index_snp_name not in ld_index:
         return None
     
-    snp_ld = ld_df[ld_df['SNP_A'] == index_snp_name].copy()
+    ld_pairs = ld_index[index_snp_name]
     
-    if len(snp_ld) == 0:
-        if logger:
-            logger.debug(f"No LD information found for {index_snp_name}")
+    ld_pairs_filtered = [(snp_b, r2) for snp_b, r2 in ld_pairs if snp_b != index_snp_name]
+    
+    if len(ld_pairs_filtered) == 0:
         return None
     
-    snp_ld = snp_ld[snp_ld['SNP_B'] != index_snp_name]
+    min_p_value = float('inf')
+    best_proxy = None
     
-    if len(snp_ld) == 0:
-        return None
+    for snp_b, r2 in ld_pairs_filtered:
+        if snp_b in meta_index_mrmega:
+            snp_stats = meta_index_mrmega[snp_b]
+            p_value = snp_stats['P_value']
+            
+            if p_value < min_p_value:
+                min_p_value = p_value
+                best_proxy = {
+                    'proxy_snp': snp_b,
+                    'proxy_r2': r2,
+                    'proxy_p': p_value,
+                    'proxy_beta': snp_stats['BETA'],
+                    'proxy_p_ancestry_het': snp_stats['P_ancestry_het'],
+                    'proxy_p_residual_het': snp_stats['P_residual_het']
+                }
     
-    proxy_candidates = snp_ld.merge(meta_data_df, left_on='SNP_B', right_on='SNP', how='inner')
+    return best_proxy
+
+
+def process_single_locus(args):
+    """
+    Process a single locus to extract all statistics.
+    Worker function for parallel processing.
     
-    if len(proxy_candidates) == 0:
-        if logger:
-            logger.debug(f"No proxy SNPs found in MRMEGA results for {index_snp_name}")
-        return None
+    Args:
+        args: Tuple of (locus_id, locus_snps_df, meta_index, ld_index)
+        
+    Returns:
+        Dict containing locus information
+    """
+    locus_id, locus_snps_df, meta_index, ld_index = args
     
-    best_proxy = proxy_candidates.loc[proxy_candidates['P_value'].idxmin()]
+    chr_val = locus_snps_df['CHR'].iloc[0]
+    locus_start = locus_snps_df['Locus_Start'].iloc[0]
+    locus_end = locus_snps_df['Locus_End'].iloc[0]
     
-    return {
-        'proxy_snp': best_proxy['SNP_B'],
-        'proxy_r2': best_proxy['R2'],
-        'proxy_p': best_proxy['P_value'],
-        'proxy_beta': best_proxy['BETA'],
-        'proxy_p_ancestry_het': best_proxy['P_ancestry_het'],
-        'proxy_p_residual_het': best_proxy['P_residual_het']
+    contributing_analyses = locus_snps_df['Analysis'].unique().tolist()
+    contributing_analyses_str = ','.join(sorted(contributing_analyses))
+    
+    index_snp = select_index_snp(locus_snps_df, meta_index)
+    index_snp_name = index_snp['SNP']
+    index_snp_bp = index_snp['BP']
+    index_snp_source = index_snp['Analysis']
+    
+    locus_info = {
+        'Locus_ID': locus_id,
+        'CHR': chr_val,
+        'Start_BP': int(locus_start),
+        'End_BP': int(locus_end),
+        'Index_SNP': index_snp_name,
+        'Index_BP': int(index_snp_bp),
+        'N_LeadSNPs': len(locus_snps_df),
+        'Contributing_Analyses': contributing_analyses_str
     }
+    
+    for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
+        if analysis_name in meta_index:
+            lead_snps_str, lead_p_str = get_lead_snps_by_analysis(
+                locus_snps_df, analysis_name, meta_index[analysis_name]
+            )
+        else:
+            lead_snps_str, lead_p_str = 'NA', 'NA'
+        
+        locus_info[f'{analysis_name}_LeadSNPs'] = lead_snps_str
+        locus_info[f'{analysis_name}_LeadSNPs_P'] = lead_p_str
+        
+        if analysis_name in ['EUR', 'CROSS']:
+            if analysis_name in meta_index and index_snp_name in meta_index[analysis_name]:
+                snp_stats = meta_index[analysis_name][index_snp_name]
+                locus_info[f'{analysis_name}_P'] = snp_stats['P_value']
+                locus_info[f'{analysis_name}_BETA'] = snp_stats['BETA']
+            else:
+                locus_info[f'{analysis_name}_P'] = 'NA'
+                locus_info[f'{analysis_name}_BETA'] = 'NA'
+        
+        elif analysis_name == 'MRMEGA':
+            if 'MRMEGA' in meta_index:
+                if index_snp_name in meta_index['MRMEGA']:
+                    snp_stats = meta_index['MRMEGA'][index_snp_name]
+                    locus_info['MRMEGA_P'] = snp_stats['P_value']
+                    locus_info['MRMEGA_BETA'] = snp_stats['BETA']
+                    locus_info['MRMEGA_P_ancestry_het'] = snp_stats['P_ancestry_het']
+                    locus_info['MRMEGA_P_residual_het'] = snp_stats['P_residual_het']
+                    locus_info['MRMEGA_Proxy_SNP'] = 'NA'
+                    locus_info['MRMEGA_Proxy_R2'] = 'NA'
+                    locus_info['MRMEGA_Proxy_P'] = 'NA'
+                else:
+                    locus_info['MRMEGA_P'] = 'NA'
+                    locus_info['MRMEGA_BETA'] = 'NA'
+                    locus_info['MRMEGA_P_ancestry_het'] = 'NA'
+                    locus_info['MRMEGA_P_residual_het'] = 'NA'
+                    
+                    proxy_result = find_proxy_from_ld_index(
+                        index_snp_name=index_snp_name,
+                        ld_index=ld_index,
+                        meta_index_mrmega=meta_index['MRMEGA']
+                    )
+                    
+                    if proxy_result:
+                        locus_info['MRMEGA_Proxy_SNP'] = proxy_result['proxy_snp']
+                        locus_info['MRMEGA_Proxy_R2'] = proxy_result['proxy_r2']
+                        locus_info['MRMEGA_Proxy_P'] = proxy_result['proxy_p']
+                    else:
+                        locus_info['MRMEGA_Proxy_SNP'] = 'NA'
+                        locus_info['MRMEGA_Proxy_R2'] = 'NA'
+                        locus_info['MRMEGA_Proxy_P'] = 'NA'
+            else:
+                locus_info['MRMEGA_P'] = 'NA'
+                locus_info['MRMEGA_BETA'] = 'NA'
+                locus_info['MRMEGA_P_ancestry_het'] = 'NA'
+                locus_info['MRMEGA_P_residual_het'] = 'NA'
+                locus_info['MRMEGA_Proxy_SNP'] = 'NA'
+                locus_info['MRMEGA_Proxy_R2'] = 'NA'
+                locus_info['MRMEGA_Proxy_P'] = 'NA'
+    
+    return locus_info
 
 
-def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger):
+def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger, n_cores=56):
     """
     Integrate lead SNPs from multiple analyses into independent loci using greedy merge.
+    Parallel processing version.
     
     Args:
         clumped_files: Dict of analysis_name: clumped_file_path
@@ -425,6 +570,7 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
         ref_panel_prefix: Path prefix to 1000G reference panel
         plink_bin: Path to PLINK executable
         logger: Logger instance
+        n_cores: Number of CPU cores to use
     """
     logger.info("Step 1: Loading lead SNPs from clumping results")
     
@@ -461,7 +607,7 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
     n_loci = merged_loci['Locus_ID'].nunique()
     logger.info(f"Merged into {n_loci} independent loci")
     
-    logger.info("Step 4: Loading META analysis results for statistics look-up")
+    logger.info("Step 4: Loading META analysis results and building hash indices")
     meta_data = {}
     for analysis_name, meta_file in meta_files.items():
         logger.info(f"Loading {analysis_name} META results from {meta_file}")
@@ -471,12 +617,16 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
             meta_data[analysis_name] = load_meta_results(meta_file, 'MRMEGA')
         logger.info(f"Loaded {len(meta_data[analysis_name])} variants from {analysis_name}")
     
+    logger.info("Building hash indices for fast SNP lookup")
+    meta_index = build_meta_index(meta_data)
+    logger.info("Hash indices built successfully")
+    
     logger.info("Step 5: Identifying all unique index SNPs across loci")
     
     all_index_snps = set()
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
         locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
-        index_snp = select_index_snp(locus_snps, meta_data)
+        index_snp = select_index_snp(locus_snps, meta_index)
         all_index_snps.add(index_snp['SNP'])
     
     logger.info(f"Total {len(all_index_snps)} unique index SNPs identified")
@@ -484,11 +634,9 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
     logger.info("Step 6: Checking which index SNPs are missing in MRMEGA")
     
     missing_mrmega_snps = set()
-    if 'MRMEGA' in meta_data:
-        mrmega_snp_set = set(meta_data['MRMEGA']['SNP'].unique())
-        for index_snp_name in all_index_snps:
-            if index_snp_name not in mrmega_snp_set:
-                missing_mrmega_snps.add(index_snp_name)
+    if 'MRMEGA' in meta_index:
+        mrmega_snp_set = set(meta_index['MRMEGA'].keys())
+        missing_mrmega_snps = all_index_snps - mrmega_snp_set
         
         logger.info(f"Found {len(missing_mrmega_snps)} index SNPs missing in MRMEGA")
         logger.info(f"MRMEGA has {len(all_index_snps) - len(missing_mrmega_snps)} index SNPs present")
@@ -498,6 +646,8 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
     logger.info("Step 7: Batch calculating LD for all missing MRMEGA index SNPs")
     
     ld_results = None
+    ld_index = {}
+    
     if len(missing_mrmega_snps) > 0:
         logger.info(f"Missing MRMEGA index SNPs: {sorted(missing_mrmega_snps)}")
         ld_results = batch_calculate_ld(
@@ -511,125 +661,25 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
         
         if ld_results is not None:
             logger.info(f"LD calculation successful, found {len(ld_results)} LD pairs")
+            logger.info("Building LD hash index for fast proxy lookup")
+            ld_index = build_ld_index(ld_results)
+            logger.info(f"LD index built for {len(ld_index)} index SNPs")
         else:
             logger.warning("LD calculation failed or returned no results")
     else:
         logger.info("No missing MRMEGA index SNPs, skipping LD calculation")
     
-    logger.info("Step 8: Generating final locus summary with MRMEGA proxy SNPs")
-    locus_summary = []
+    logger.info(f"Step 8: Parallel processing {n_loci} loci using {n_cores} CPU cores")
     
-    lookup_diagnostics = {
-        'EUR': {'found': 0, 'missing': 0},
-        'CROSS': {'found': 0, 'missing': 0},
-        'MRMEGA': {'found': 0, 'missing': 0, 'proxy_used': 0, 'proxy_failed': 0}
-    }
-    
+    locus_args = []
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
         locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
-        
-        chr_val = locus_snps['CHR'].iloc[0]
-        locus_start = locus_snps['Locus_Start'].iloc[0]
-        locus_end = locus_snps['Locus_End'].iloc[0]
-        
-        contributing_analyses = locus_snps['Analysis'].unique().tolist()
-        contributing_analyses_str = ','.join(sorted(contributing_analyses))
-        
-        index_snp = select_index_snp(locus_snps, meta_data)
-        index_snp_name = index_snp['SNP']
-        index_snp_bp = index_snp['BP']
-        index_snp_source = index_snp['Analysis']
-        
-        locus_info = {
-            'Locus_ID': locus_id,
-            'CHR': chr_val,
-            'Start_BP': int(locus_start),
-            'End_BP': int(locus_end),
-            'Index_SNP': index_snp_name,
-            'Index_BP': int(index_snp_bp),
-            'N_LeadSNPs': len(locus_snps),
-            'Contributing_Analyses': contributing_analyses_str
-        }
-        
-        logger.debug(f"{locus_id}: Index SNP = {index_snp_name} (from {index_snp_source}), Contributing = {contributing_analyses_str}")
-        
-        for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
-            if analysis_name in meta_data:
-                lead_snps_str, lead_p_str = get_lead_snps_by_analysis(locus_snps, analysis_name, meta_data[analysis_name])
-            else:
-                lead_snps_str, lead_p_str = 'NA', 'NA'
-            
-            locus_info[f'{analysis_name}_LeadSNPs'] = lead_snps_str
-            locus_info[f'{analysis_name}_LeadSNPs_P'] = lead_p_str
-            
-            if analysis_name in ['EUR', 'CROSS']:
-                if analysis_name in meta_data:
-                    snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
-                    if len(snp_stats) > 0:
-                        locus_info[f'{analysis_name}_P'] = snp_stats['P_value'].iloc[0]
-                        locus_info[f'{analysis_name}_BETA'] = snp_stats['BETA'].iloc[0]
-                        lookup_diagnostics[analysis_name]['found'] += 1
-                    else:
-                        locus_info[f'{analysis_name}_P'] = 'NA'
-                        locus_info[f'{analysis_name}_BETA'] = 'NA'
-                        lookup_diagnostics[analysis_name]['missing'] += 1
-                        logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name}")
-                else:
-                    locus_info[f'{analysis_name}_P'] = 'NA'
-                    locus_info[f'{analysis_name}_BETA'] = 'NA'
-            
-            elif analysis_name == 'MRMEGA':
-                if 'MRMEGA' in meta_data:
-                    snp_stats = meta_data['MRMEGA'][meta_data['MRMEGA']['SNP'] == index_snp_name]
-                    if len(snp_stats) > 0:
-                        locus_info['MRMEGA_P'] = snp_stats['P_value'].iloc[0]
-                        locus_info['MRMEGA_BETA'] = snp_stats['BETA'].iloc[0]
-                        locus_info['MRMEGA_P_ancestry_het'] = snp_stats['P_ancestry_het'].iloc[0]
-                        locus_info['MRMEGA_P_residual_het'] = snp_stats['P_residual_het'].iloc[0]
-                        locus_info['MRMEGA_Proxy_SNP'] = 'NA'
-                        locus_info['MRMEGA_Proxy_R2'] = 'NA'
-                        locus_info['MRMEGA_Proxy_P'] = 'NA'
-                        lookup_diagnostics['MRMEGA']['found'] += 1
-                        logger.debug(f"{locus_id}: Index SNP {index_snp_name} found directly in MRMEGA")
-                    else:
-                        locus_info['MRMEGA_P'] = 'NA'
-                        locus_info['MRMEGA_BETA'] = 'NA'
-                        locus_info['MRMEGA_P_ancestry_het'] = 'NA'
-                        locus_info['MRMEGA_P_residual_het'] = 'NA'
-                        
-                        logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in MRMEGA, searching for proxy")
-                        
-                        proxy_result = find_proxy_from_ld(
-                            index_snp_name=index_snp_name,
-                            ld_df=ld_results,
-                            meta_data_df=meta_data['MRMEGA'],
-                            logger=logger
-                        )
-                        
-                        if proxy_result:
-                            locus_info['MRMEGA_Proxy_SNP'] = proxy_result['proxy_snp']
-                            locus_info['MRMEGA_Proxy_R2'] = proxy_result['proxy_r2']
-                            locus_info['MRMEGA_Proxy_P'] = proxy_result['proxy_p']
-                            lookup_diagnostics['MRMEGA']['proxy_used'] += 1
-                            logger.debug(f"{locus_id}: Found proxy SNP {proxy_result['proxy_snp']} (r2={proxy_result['proxy_r2']:.3f}, P={proxy_result['proxy_p']:.3e})")
-                        else:
-                            locus_info['MRMEGA_Proxy_SNP'] = 'NA'
-                            locus_info['MRMEGA_Proxy_R2'] = 'NA'
-                            locus_info['MRMEGA_Proxy_P'] = 'NA'
-                            lookup_diagnostics['MRMEGA']['proxy_failed'] += 1
-                            logger.debug(f"{locus_id}: No proxy found for {index_snp_name}")
-                        
-                        lookup_diagnostics['MRMEGA']['missing'] += 1
-                else:
-                    locus_info['MRMEGA_P'] = 'NA'
-                    locus_info['MRMEGA_BETA'] = 'NA'
-                    locus_info['MRMEGA_P_ancestry_het'] = 'NA'
-                    locus_info['MRMEGA_P_residual_het'] = 'NA'
-                    locus_info['MRMEGA_Proxy_SNP'] = 'NA'
-                    locus_info['MRMEGA_Proxy_R2'] = 'NA'
-                    locus_info['MRMEGA_Proxy_P'] = 'NA'
-        
-        locus_summary.append(locus_info)
+        locus_args.append((locus_id, locus_snps, meta_index, ld_index))
+    
+    with Pool(processes=n_cores) as pool:
+        locus_summary = pool.map(process_single_locus, locus_args)
+    
+    logger.info(f"Parallel processing completed, processed {len(locus_summary)} loci")
     
     summary_df = pd.DataFrame(locus_summary)
     
@@ -648,11 +698,22 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
     summary_df.to_csv(output_file, sep='\t', index=False)
     logger.info(f"Successfully wrote {len(summary_df)} loci to output file")
     
+    logger.info("Computing final statistics")
+    
+    eur_found = (summary_df['EUR_P'] != 'NA').sum()
+    eur_missing = (summary_df['EUR_P'] == 'NA').sum()
+    cross_found = (summary_df['CROSS_P'] != 'NA').sum()
+    cross_missing = (summary_df['CROSS_P'] == 'NA').sum()
+    mrmega_found = (summary_df['MRMEGA_P'] != 'NA').sum()
+    mrmega_missing = (summary_df['MRMEGA_P'] == 'NA').sum()
+    proxy_used = (summary_df['MRMEGA_Proxy_SNP'] != 'NA').sum()
+    proxy_failed = mrmega_missing - proxy_used
+    
     logger.info("Statistics look-up diagnostics:")
-    logger.info(f"  EUR: {lookup_diagnostics['EUR']['found']} direct, {lookup_diagnostics['EUR']['missing']} missing")
-    logger.info(f"  CROSS: {lookup_diagnostics['CROSS']['found']} direct, {lookup_diagnostics['CROSS']['missing']} missing")
-    logger.info(f"  MRMEGA: {lookup_diagnostics['MRMEGA']['found']} direct, {lookup_diagnostics['MRMEGA']['missing']} missing (Index SNP not in MRMEGA)")
-    logger.info(f"  MRMEGA proxy: {lookup_diagnostics['MRMEGA']['proxy_used']} successfully found, {lookup_diagnostics['MRMEGA']['proxy_failed']} failed")
+    logger.info(f"  EUR: {eur_found} direct, {eur_missing} missing")
+    logger.info(f"  CROSS: {cross_found} direct, {cross_missing} missing")
+    logger.info(f"  MRMEGA: {mrmega_found} direct, {mrmega_missing} missing (Index SNP not in MRMEGA)")
+    logger.info(f"  MRMEGA proxy: {proxy_used} successfully found, {proxy_failed} failed")
     
     logger.info("Locus integration completed")
     logger.info(f"Summary: {len(combined_leads)} lead SNPs merged into {n_loci} independent loci")
@@ -661,6 +722,7 @@ def integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, pli
 def main():
     """
     Main function to integrate independent loci from META analyses using greedy merge strategy.
+    Optimized for high-performance servers with parallel processing.
     """
     result_dir = Path('result')
     clumping_dir = result_dir / 'clumping'
@@ -669,7 +731,8 @@ def main():
     
     logger = setup_logging(output_dir)
     
-    logger.info("Starting independent loci integration pipeline with greedy merge strategy")
+    logger.info("Starting independent loci integration pipeline with parallel processing")
+    logger.info("Hardware: 64-Core 128GB RAM server")
     
     clumped_files = {
         'EUR': clumping_dir / 'EUR_MDD_clumped.clumped',
@@ -688,7 +751,9 @@ def main():
     ref_panel_prefix = Path('ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped')
     plink_bin = 'plink'
     
-    integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger)
+    n_cores = 56
+    
+    integrate_loci(clumped_files, meta_files, output_file, ref_panel_prefix, plink_bin, logger, n_cores=n_cores)
     
     logger.info("Pipeline completed successfully")
 
