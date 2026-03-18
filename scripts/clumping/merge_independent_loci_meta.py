@@ -276,6 +276,12 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     logger.info("Step 5: Selecting index SNPs and performing statistics look-up for each locus")
     locus_summary = []
     
+    lookup_diagnostics = {
+        'EUR': {'found': 0, 'missing': 0},
+        'CROSS': {'found': 0, 'missing': 0},
+        'MRMEGA': {'found': 0, 'missing': 0}
+    }
+    
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
         locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
         
@@ -289,6 +295,7 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
         index_snp = select_index_snp(locus_snps)
         index_snp_name = index_snp['SNP']
         index_snp_bp = index_snp['BP']
+        index_snp_source = index_snp['Analysis']
         
         locus_info = {
             'Locus_ID': locus_id,
@@ -301,15 +308,21 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
             'Contributing_Analyses': contributing_analyses_str
         }
         
+        logger.debug(f"{locus_id}: Index SNP = {index_snp_name} (from {index_snp_source}), Contributing = {contributing_analyses_str}")
+        
         for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
             if analysis_name in meta_data:
                 snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
                 if len(snp_stats) > 0:
                     locus_info[f'{analysis_name}_P'] = snp_stats['P_value'].iloc[0]
                     locus_info[f'{analysis_name}_BETA'] = snp_stats['BETA'].iloc[0]
+                    lookup_diagnostics[analysis_name]['found'] += 1
                 else:
                     locus_info[f'{analysis_name}_P'] = 'NA'
                     locus_info[f'{analysis_name}_BETA'] = 'NA'
+                    lookup_diagnostics[analysis_name]['missing'] += 1
+                    if analysis_name in contributing_analyses:
+                        logger.debug(f"{locus_id}: Index SNP {index_snp_name} not found in {analysis_name} META results, but {analysis_name} contributed to this locus")
             else:
                 locus_info[f'{analysis_name}_P'] = 'NA'
                 locus_info[f'{analysis_name}_BETA'] = 'NA'
@@ -328,6 +341,13 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     logger.info(f"Writing locus summary to {output_file}")
     summary_df.to_csv(output_file, sep='\t', index=False)
     logger.info(f"Successfully wrote {len(summary_df)} loci to output file")
+    
+    logger.info("Statistics look-up diagnostics:")
+    for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
+        found = lookup_diagnostics[analysis_name]['found']
+        missing = lookup_diagnostics[analysis_name]['missing']
+        total = found + missing
+        logger.info(f"  {analysis_name}: {found}/{total} Index SNPs found in META results ({missing} missing)")
     
     logger.info("Locus integration completed")
     logger.info(f"Summary: {len(combined_leads)} lead SNPs merged into {n_loci} independent loci")
