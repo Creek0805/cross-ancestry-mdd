@@ -76,73 +76,151 @@ def parse_plink_clumped(clumped_file):
 
 def load_meta_results(meta_file, analysis_type):
     """
-    Load META analysis results to extract effect direction and p-values.
+    Load META analysis results to extract effect size, p-values, and other statistics.
     
     Args:
         meta_file: Path to META result file
         analysis_type: 'METAL' or 'MRMEGA'
         
     Returns:
-        DataFrame with SNP, P_value, Effect_direction columns
+        DataFrame with SNP, P_value, BETA columns
     """
     if analysis_type == 'METAL':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName'])
         df['SNP'] = df['MarkerName']
         df['P_value'] = df['P-value']
-        df['Effect_direction'] = df['Effect'].apply(lambda x: '+' if x > 0 else '-')
-        return df[['SNP', 'P_value', 'Effect_direction']]
+        df['BETA'] = df['Effect']
+        return df[['SNP', 'P_value', 'BETA']]
     
     elif analysis_type == 'MRMEGA':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
         df['SNP'] = df['MarkerName']
         df['P_value'] = df['P-value_association']
-        df['Effect_direction'] = df['beta_0'].apply(lambda x: '+' if x > 0 else '-')
-        return df[['SNP', 'P_value', 'Effect_direction']]
+        df['BETA'] = df['beta_0']
+        return df[['SNP', 'P_value', 'BETA']]
     
     return pd.DataFrame()
 
 
-def merge_nearby_loci(lead_snps_df, distance_threshold=1000000):
+def initialize_windows(lead_snps_df, window_size=250000):
     """
-    Merge lead SNPs within distance_threshold into same locus.
+    Initialize genomic windows for each lead SNP.
     
     Args:
-        lead_snps_df: DataFrame with CHR, BP, and analysis source columns
-        distance_threshold: Distance in bp to merge loci (default 1Mb)
+        lead_snps_df: DataFrame with CHR, BP columns
+        window_size: Window size in bp (default 250kb on each side)
         
     Returns:
-        DataFrame with added Locus_ID column
+        DataFrame with added Window_Start and Window_End columns
+    """
+    df = lead_snps_df.copy()
+    df['Window_Start'] = df['BP'] - window_size
+    df['Window_End'] = df['BP'] + window_size
+    df['Window_Start'] = df['Window_Start'].clip(lower=0)
+    return df
+
+
+def greedy_merge_loci(lead_snps_df, logger):
+    """
+    Perform greedy overlapping merge to define independent genomic loci.
+    
+    Merging strategy:
+    1. Sort SNPs by chromosome and position
+    2. For each chromosome, iterate through SNPs
+    3. If current SNP window overlaps with current locus, merge them
+    4. Update locus boundaries to cover all merged SNPs
+    5. If no overlap, start a new locus
+    
+    Args:
+        lead_snps_df: DataFrame with CHR, BP, Window_Start, Window_End columns
+        logger: Logger instance
+        
+    Returns:
+        DataFrame with added Locus_ID, Locus_Start, Locus_End columns
     """
     df_sorted = lead_snps_df.sort_values(['CHR', 'BP']).reset_index(drop=True)
     
     locus_id = 1
     locus_ids = []
+    locus_starts = []
+    locus_ends = []
+    
+    current_locus_start = None
+    current_locus_end = None
+    current_chr = None
     
     for i in range(len(df_sorted)):
+        snp_chr = df_sorted.loc[i, 'CHR']
+        snp_start = df_sorted.loc[i, 'Window_Start']
+        snp_end = df_sorted.loc[i, 'Window_End']
+        
         if i == 0:
+            current_chr = snp_chr
+            current_locus_start = snp_start
+            current_locus_end = snp_end
             locus_ids.append(f'LN{locus_id:03d}')
+            locus_starts.append(current_locus_start)
+            locus_ends.append(current_locus_end)
             continue
         
-        current_chr = df_sorted.loc[i, 'CHR']
-        current_bp = df_sorted.loc[i, 'BP']
-        prev_chr = df_sorted.loc[i-1, 'CHR']
-        prev_bp = df_sorted.loc[i-1, 'BP']
-        
-        if current_chr == prev_chr and (current_bp - prev_bp) < distance_threshold:
-            locus_ids.append(f'LN{locus_id:03d}')
-        else:
+        if snp_chr != current_chr:
             locus_id += 1
+            current_chr = snp_chr
+            current_locus_start = snp_start
+            current_locus_end = snp_end
             locus_ids.append(f'LN{locus_id:03d}')
+            locus_starts.append(current_locus_start)
+            locus_ends.append(current_locus_end)
+        else:
+            if snp_start <= current_locus_end:
+                current_locus_end = max(current_locus_end, snp_end)
+                locus_ids.append(f'LN{locus_id:03d}')
+                locus_starts.append(current_locus_start)
+                locus_ends.append(current_locus_end)
+            else:
+                locus_id += 1
+                current_locus_start = snp_start
+                current_locus_end = snp_end
+                locus_ids.append(f'LN{locus_id:03d}')
+                locus_starts.append(current_locus_start)
+                locus_ends.append(current_locus_end)
     
     df_sorted['Locus_ID'] = locus_ids
+    df_sorted['Locus_Start'] = locus_starts
+    df_sorted['Locus_End'] = locus_ends
+    
     return df_sorted
+
+
+def select_index_snp(locus_snps_df):
+    """
+    Select the index SNP for a locus.
+    
+    Selection priority:
+    1. If CROSS analysis SNPs present, select the one with smallest CROSS P-value
+    2. Otherwise, select the SNP with smallest P-value across all analyses
+    
+    Args:
+        locus_snps_df: DataFrame containing all SNPs in a locus
+        
+    Returns:
+        Series representing the index SNP
+    """
+    cross_snps = locus_snps_df[locus_snps_df['Analysis'] == 'CROSS']
+    
+    if len(cross_snps) > 0:
+        index_snp = cross_snps.loc[cross_snps['P'].idxmin()]
+    else:
+        index_snp = locus_snps_df.loc[locus_snps_df['P'].idxmin()]
+    
+    return index_snp
 
 
 def integrate_loci(clumped_files, meta_files, output_file, logger):
     """
-    Integrate lead SNPs from multiple analyses into independent loci.
+    Integrate lead SNPs from multiple analyses into independent loci using greedy merge.
     
     Args:
         clumped_files: Dict of analysis_name: clumped_file_path
@@ -173,15 +251,19 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
     combined_leads = pd.concat(all_lead_snps, ignore_index=True)
     logger.info(f"Total {len(combined_leads)} lead SNPs across all analyses")
     
-    logger.info("Step 2: Merging lead SNPs within 1Mb into same locus")
+    logger.info("Step 2: Initializing genomic windows (±250kb) for each lead SNP")
     combined_leads['CHR'] = combined_leads['CHR'].astype(str)
     combined_leads['BP'] = combined_leads['BP'].astype(int)
     
-    merged_loci = merge_nearby_loci(combined_leads, distance_threshold=1000000)
+    combined_leads = initialize_windows(combined_leads, window_size=250000)
+    logger.info(f"Initialized windows for {len(combined_leads)} SNPs")
+    
+    logger.info("Step 3: Performing greedy overlapping merge to define independent loci")
+    merged_loci = greedy_merge_loci(combined_leads, logger)
     n_loci = merged_loci['Locus_ID'].nunique()
     logger.info(f"Merged into {n_loci} independent loci")
     
-    logger.info("Step 3: Loading META analysis results for region-based annotation")
+    logger.info("Step 4: Loading META analysis results for statistics look-up")
     meta_data = {}
     for analysis_name, meta_file in meta_files.items():
         logger.info(f"Loading {analysis_name} META results from {meta_file}")
@@ -191,54 +273,57 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
             meta_data[analysis_name] = load_meta_results(meta_file, 'MRMEGA')
         logger.info(f"Loaded {len(meta_data[analysis_name])} variants from {analysis_name}")
     
-    logger.info("Step 4: Generating locus summary table")
+    logger.info("Step 5: Selecting index SNPs and performing statistics look-up for each locus")
     locus_summary = []
     
     for locus_id in sorted(merged_loci['Locus_ID'].unique()):
         locus_snps = merged_loci[merged_loci['Locus_ID'] == locus_id]
         
         chr_val = locus_snps['CHR'].iloc[0]
-        min_bp = locus_snps['BP'].min()
-        max_bp = locus_snps['BP'].max()
+        locus_start = locus_snps['Locus_Start'].iloc[0]
+        locus_end = locus_snps['Locus_End'].iloc[0]
         
         contributing_analyses = locus_snps['Analysis'].unique().tolist()
         contributing_analyses_str = ','.join(sorted(contributing_analyses))
         
+        index_snp = select_index_snp(locus_snps)
+        index_snp_name = index_snp['SNP']
+        index_snp_bp = index_snp['BP']
+        
         locus_info = {
             'Locus_ID': locus_id,
             'CHR': chr_val,
-            'Start_BP': min_bp,
-            'End_BP': max_bp,
+            'Start_BP': int(locus_start),
+            'End_BP': int(locus_end),
+            'Index_SNP': index_snp_name,
+            'Index_BP': int(index_snp_bp),
             'N_LeadSNPs': len(locus_snps),
             'Contributing_Analyses': contributing_analyses_str
         }
         
         for analysis_name in ['EUR', 'CROSS', 'MRMEGA']:
-            if analysis_name in contributing_analyses:
-                locus_analysis_snps = locus_snps[locus_snps['Analysis'] == analysis_name]
-                min_p = locus_analysis_snps['P'].min()
-                
-                best_snp = locus_analysis_snps.loc[locus_analysis_snps['P'].idxmin()]
-                snp_name = best_snp['SNP']
-                
-                if analysis_name in meta_data:
-                    snp_meta = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == snp_name]
-                    if len(snp_meta) > 0:
-                        effect_dir = snp_meta['Effect_direction'].iloc[0]
-                    else:
-                        effect_dir = 'NA'
+            if analysis_name in meta_data:
+                snp_stats = meta_data[analysis_name][meta_data[analysis_name]['SNP'] == index_snp_name]
+                if len(snp_stats) > 0:
+                    locus_info[f'{analysis_name}_P'] = snp_stats['P_value'].iloc[0]
+                    locus_info[f'{analysis_name}_BETA'] = snp_stats['BETA'].iloc[0]
                 else:
-                    effect_dir = 'NA'
-                
-                locus_info[f'{analysis_name}_P'] = min_p
-                locus_info[f'{analysis_name}_Effect'] = effect_dir
+                    locus_info[f'{analysis_name}_P'] = 'NA'
+                    locus_info[f'{analysis_name}_BETA'] = 'NA'
             else:
                 locus_info[f'{analysis_name}_P'] = 'NA'
-                locus_info[f'{analysis_name}_Effect'] = 'NA'
+                locus_info[f'{analysis_name}_BETA'] = 'NA'
         
         locus_summary.append(locus_info)
     
     summary_df = pd.DataFrame(locus_summary)
+    
+    column_order = [
+        'Locus_ID', 'CHR', 'Start_BP', 'End_BP', 'Index_SNP', 'Index_BP', 
+        'N_LeadSNPs', 'Contributing_Analyses',
+        'EUR_P', 'EUR_BETA', 'CROSS_P', 'CROSS_BETA', 'MRMEGA_P', 'MRMEGA_BETA'
+    ]
+    summary_df = summary_df[column_order]
     
     logger.info(f"Writing locus summary to {output_file}")
     summary_df.to_csv(output_file, sep='\t', index=False)
@@ -250,7 +335,7 @@ def integrate_loci(clumped_files, meta_files, output_file, logger):
 
 def main():
     """
-    Main function to integrate independent loci from META analyses.
+    Main function to integrate independent loci from META analyses using greedy merge strategy.
     """
     result_dir = Path('result')
     clumping_dir = result_dir / 'clumping'
@@ -259,7 +344,7 @@ def main():
     
     logger = setup_logging(output_dir)
     
-    logger.info("Starting independent loci integration pipeline")
+    logger.info("Starting independent loci integration pipeline with greedy merge strategy")
     
     clumped_files = {
         'EUR': clumping_dir / 'EUR_MDD_clumped.clumped',
