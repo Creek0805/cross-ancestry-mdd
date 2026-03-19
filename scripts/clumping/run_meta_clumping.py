@@ -1,7 +1,11 @@
 import subprocess
 import logging
+import tempfile
 from pathlib import Path
 from datetime import datetime
+
+import pandas as pd
+import numpy as np
 
 
 def setup_logging(output_dir):
@@ -33,191 +37,89 @@ def setup_logging(output_dir):
     return logger
 
 
-def run_plink_clumping(plink_bin, bfile, clump_file, snp_field, p_field,
-                       output_prefix, logger, keep_file=None):
+def build_bim_index(bfile, logger):
     """
-    Execute PLINK clumping on a single association results file.
+    Parse a PLINK .bim file and build a positional lookup index keyed by (CHR, POS).
+
+    CHR values are normalised (strip 'chr' prefix, lowercase) to ensure
+    consistent matching. Where duplicate (CHR, POS) entries exist, the first
+    occurrence is retained.
 
     Args:
-        plink_bin:     Path to PLINK executable.
-        bfile:         Reference panel prefix (no extension).
-        clump_file:    Association results file path.
-        snp_field:     Column name for SNP identifier.
-        p_field:       Column name for P-value.
-        output_prefix: Output file prefix for PLINK.
-        logger:        Logger instance.
-        keep_file:     Optional path to a PLINK --keep sample list file.
+        bfile:  Path prefix of the PLINK binary fileset (no extension).
+        logger: Logger instance.
 
     Returns:
-        True on success, False on failure.
+        Dict keyed by (normalised_chr_str, pos_int) -> bim_snp_id.
+        Returns an empty dict if the .bim file cannot be read.
     """
-    cmd = [
-        str(plink_bin),
-        '--bfile',            str(bfile),
-        '--clump',            str(clump_file),
-        '--clump-snp-field',  snp_field,
-        '--clump-field',      p_field,
-        '--clump-p1',         '5e-8',
-        '--clump-p2',         '0.05',
-        '--clump-r2',         '0.1',
-        '--clump-kb',         '500',
-        '--threads',          '60',
-        '--out',              str(output_prefix),
-    ]
+    bim_path = Path(str(bfile) + '.bim')
+    if not bim_path.exists():
+        logger.error(f"BIM file not found: {bim_path}")
+        return {}
 
-    if keep_file is not None:
-        cmd.extend(['--keep', str(keep_file)])
+    logger.info(f"Loading BIM index from: {bim_path}")
 
-    logger.info(f"Executing PLINK clumping: {' '.join(cmd)}")
+    bim_df = pd.read_csv(
+        bim_path, sep='\t', header=None,
+        names=['CHR', 'SNP_ID', 'CM', 'POS', 'A1', 'A2'],
+        dtype={'CHR': str, 'SNP_ID': str, 'POS': int, 'A1': str, 'A2': str}
+    )
+
+    bim_index = {}
+    for row in bim_df.itertuples(index=False):
+        key = (str(row.CHR).strip(), row.POS)
+        if key not in bim_index:
+            bim_index[key] = row.SNP_ID
+
+    logger.info(
+        f"BIM index built: {len(bim_df)} variants, "
+        f"{len(bim_index)} unique (CHR, POS) entries"
+    )
+
+    # Log a sample of BIM CHR values to verify format.
+    sample_chrs = bim_df['CHR'].head(3).tolist()
+    logger.debug(f"BIM sample CHR values: {sample_chrs}")
+
+    return bim_index
+
+
+def reformat_snp_ids(input_file, snp_field, p_field,
+                     chr_field, pos_field,
+                     bim_index, tmp_dir, logger):
+    """
+    Rewrite association file SNP IDs to match the BIM variant ID format.
+
+    Matching is performed solely on (CHR, POS) coordinates. The CHR value
+    from the association file is normalised (float->int->str, strip 'chr'
+    prefix) before lookup to ensure format parity with BIM index keys.
+
+    The SNP field in the output is replaced with the BIM ID so that PLINK
+    clumping can match variants against the reference panel.
+
+    Args:
+        input_file:  Path to the original association results file.
+        snp_field:   Column name for the SNP identifier (will be overwritten).
+        p_field:     Column name for the P-value.
+        chr_field:   Column name for chromosome.
+        pos_field:   Column name for base-pair position.
+        bim_index:   Dict from build_bim_index: (chr_str, pos_int) -> bim_id.
+        tmp_dir:     Directory for the temporary reformatted output file.
+        logger:      Logger instance.
+
+    Returns:
+        Path to the temporary reformatted file, or None on failure.
+    """
+    logger.info(f"Reformatting SNP IDs for PLINK compatibility: {input_file}")
 
     try:
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        logger.debug(f"PLINK stdout:\n{result.stdout}")
-        if result.stderr:
-            logger.debug(f"PLINK stderr:\n{result.stderr}")
-        logger.info(f"Clumping completed: {output_prefix}.clumped")
-        return True
-    except subprocess.CalledProcessError as e:
-        logger.error(f"PLINK clumping failed (return code {e.returncode})")
-        logger.error(f"PLINK stderr:\n{e.stderr}")
-        return False
-    except FileNotFoundError:
-        logger.error(f"PLINK executable not found: {plink_bin}")
-        return False
+        df = pd.read_csv(input_file, sep='\t', dtype=str)
+    except Exception as e:
+        logger.error(f"Failed to read input file {input_file}: {e}")
+        return None
 
+    n_raw = len(df)
+    logger.info(f"Loaded {n_raw} rows from {Path(input_file).name}")
 
-def main():
-    """
-    Entry point for the META analysis clumping pipeline.
-
-    Reference panel strategy:
-      - EUR: 1000G EUR Phase3 deduped panel; BIM uses rsIDs; direct clumping.
-      - EAS: 1000G EAS Phase3 deduped panel; BIM uses rsIDs; direct clumping.
-      - CROSS (METAL): MixedPanel_rsid (pre-renamed by update_mixed_panel_ids.py);
-            BIM now carries rsIDs; MarkerName in METAL output is rsID; direct clumping.
-      - MR-MEGA: same MixedPanel_rsid panel; MarkerName is rsID; direct clumping.
-
-    Prerequisite: run scripts/clumping/update_mixed_panel_ids.py once before
-    executing this pipeline to ensure MixedPanel_rsid exists with rsID BIM entries.
-
-    METAL output column schema (all three files):
-        Chromosome, Position, MarkerName, Allele1, Allele2, Effect, StdErr, P-value, ...
-
-    MR-MEGA cleaned output column schema:
-        MarkerName, Chromosome, Position, EA, NEA, ..., P-value_association, ...
-    """
-    project_root     = Path(__file__).resolve().parent.parent.parent
-    plink_bin        = project_root / 'software/plink_projects/plink'
-    ref_eur_panel    = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
-    ref_eas_panel    = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
-    ref_mixed_rsid   = project_root / 'ref_data/plink2_1kg/MixedPanel_rsid'
-    mixed_keep       = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
-    output_dir       = project_root / 'result/clumping'
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    logger = setup_logging(output_dir)
-
-    logger.info("=== META clumping pipeline started ===")
-    logger.info(f"Project root       : {project_root}")
-    logger.info(f"PLINK binary       : {plink_bin}")
-    logger.info(f"EUR reference panel: {ref_eur_panel}")
-    logger.info(f"EAS reference panel: {ref_eas_panel}")
-    logger.info(f"Mixed rsID panel   : {ref_mixed_rsid}")
-    logger.info(f"Mixed-ancestry keep: {mixed_keep}")
-    logger.info(f"Output directory   : {output_dir}")
-
-    # Validate critical prerequisites before launching any task.
-    for label, path in [
-        ("PLINK binary",        plink_bin),
-        ("Mixed rsID panel BIM", Path(str(ref_mixed_rsid) + '.bim')),
-        ("Mixed rsID panel BED", Path(str(ref_mixed_rsid) + '.bed')),
-        ("Mixed-ancestry keep",  mixed_keep),
-    ]:
-        if not path.exists():
-            logger.error(f"{label} not found: {path}")
-            raise FileNotFoundError(
-                f"{label} not found: {path}. "
-                f"Run scripts/clumping/update_mixed_panel_ids.py first."
-            )
-
-    # Task definitions.
-    # All four tasks use direct clumping against panels whose BIM already
-    # carries rsIDs; no SNP ID reformatting step is required.
-    tasks = [
-        {
-            'name':       'METAL_EUR',
-            'input_file': project_root / 'result/metal/EUR_MDD_metal.tbl',
-            'snp_field':  'MarkerName',
-            'p_field':    'P-value',
-            'bfile':      ref_eur_panel,
-            'keep_file':  None,
-        },
-        {
-            'name':       'METAL_EAS',
-            'input_file': project_root / 'result/metal/EAS_MDD_metal.tbl',
-            'snp_field':  'MarkerName',
-            'p_field':    'P-value',
-            'bfile':      ref_eas_panel,
-            'keep_file':  None,
-        },
-        {
-            'name':       'METAL_CROSS',
-            'input_file': project_root / 'result/metal/CROSS_ANCESTRY_MDD_metal.tbl',
-            'snp_field':  'MarkerName',
-            'p_field':    'P-value',
-            'bfile':      ref_mixed_rsid,
-            'keep_file':  mixed_keep,
-        },
-        {
-            'name':       'MRMEGA',
-            'input_file': project_root / 'result/mrmega/mrmega_cleaned.result',
-            'snp_field':  'MarkerName',
-            'p_field':    'P-value_association',
-            'bfile':      ref_mixed_rsid,
-            'keep_file':  mixed_keep,
-        },
-    ]
-
-    success_count = 0
-    fail_count    = 0
-
-    for task in tasks:
-        name       = task['name']
-        input_file = Path(task['input_file'])
-        logger.info(f"--- Processing task: {name} ---")
-
-        if not input_file.exists():
-            logger.error(f"[{name}] Input file not found: {input_file}. Skipping.")
-            fail_count += 1
-            continue
-
-        output_prefix = output_dir / name
-
-        success = run_plink_clumping(
-            plink_bin     = plink_bin,
-            bfile         = task['bfile'],
-            clump_file    = input_file,
-            snp_field     = task['snp_field'],
-            p_field       = task['p_field'],
-            output_prefix = output_prefix,
-            logger        = logger,
-            keep_file     = task['keep_file'],
-        )
-
-        if success:
-            success_count += 1
-            logger.info(f"[{name}] Clumping output: {output_prefix}.clumped")
-        else:
-            fail_count += 1
-            logger.error(f"[{name}] Clumping failed.")
-
-    logger.info("=== Clumping pipeline complete ===")
-    logger.info(f"Tasks succeeded: {success_count} / {len(tasks)}")
-    logger.info(f"Tasks failed   : {fail_count} / {len(tasks)}")
-
-    if fail_count > 0:
-        raise RuntimeError(f"{fail_count} clumping task(s) failed. Check log for details.")
-
-
-if __name__ == '__main__':
-    main()
+    for col in [snp_field, p_field, chr_field, pos_field]:
+        if col
