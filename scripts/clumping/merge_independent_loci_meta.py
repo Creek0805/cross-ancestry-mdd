@@ -2,11 +2,6 @@ import pandas as pd
 import logging
 from pathlib import Path
 from datetime import datetime
-from multiprocessing import Pool
-from functools import partial
-
-
-N_CORES = 56
 
 
 def setup_logging(output_dir):
@@ -199,7 +194,7 @@ def load_meta_results(meta_file, analysis_type):
 def build_meta_coord_dict(meta_file, logger):
     """
     Build coordinate mapping from METAL meta file for rsID-based clumped files.
-    Uses chunked reading for memory efficiency.
+    Vectorized implementation using usecols for efficient reading.
     
     Args:
         meta_file: Path to METAL result file
@@ -208,34 +203,44 @@ def build_meta_coord_dict(meta_file, logger):
     Returns:
         Dict mapping rsid to (chr, pos)
     """
-    coord_dict = {}
-    n_parsed = 0
-    n_failed = 0
-    chunksize = 100000
-    
     try:
-        for chunk in pd.read_csv(meta_file, sep='\t', dtype=str, chunksize=chunksize, low_memory=False):
-            chunk = chunk.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
-            
-            for _, row in chunk.iterrows():
-                rsid = str(row['MarkerName']).strip()
-                chr_val = str(row['Chromosome']).strip()
-                try:
-                    chr_val = str(int(float(chr_val)))
-                except (ValueError, TypeError):
-                    pass
-                
-                try:
-                    pos_val = int(float(row['Position']))
-                    coord_dict[rsid] = (chr_val, pos_val)
-                    n_parsed += 1
-                except (ValueError, TypeError):
-                    n_failed += 1
-                    continue
-    
-    except pd.errors.ParserError as e:
+        df = pd.read_csv(
+            meta_file, 
+            sep='\t', 
+            usecols=['MarkerName', 'Chromosome', 'Position'],
+            dtype=str,
+            low_memory=False
+        )
+    except Exception as e:
         logger.error(f"Failed to parse meta file: {e}")
         return {}
+    
+    df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
+    n_raw = len(df)
+    
+    df['rsid'] = df['MarkerName'].str.strip()
+    
+    def normalize_chr(val):
+        val = str(val).strip()
+        try:
+            return str(int(float(val)))
+        except (ValueError, TypeError):
+            return val
+    
+    df['chr_norm'] = df['Chromosome'].apply(normalize_chr)
+    
+    try:
+        df['pos_norm'] = df['Position'].astype(float).astype(int)
+        n_parsed = len(df)
+        n_failed = n_raw - n_parsed
+    except Exception:
+        df['pos_norm'] = pd.to_numeric(df['Position'], errors='coerce')
+        df = df.dropna(subset=['pos_norm'])
+        df['pos_norm'] = df['pos_norm'].astype(int)
+        n_parsed = len(df)
+        n_failed = n_raw - n_parsed
+    
+    coord_dict = dict(zip(df['rsid'], zip(df['chr_norm'], df['pos_norm'])))
     
     logger.info(f"Coordinate mapping: {n_parsed} successfully parsed, {n_failed} failed")
     
@@ -281,13 +286,13 @@ def initialize_windows(lead_snps_df, window_size=250000):
 def greedy_merge_loci(lead_snps_df, logger):
     """
     Perform greedy overlapping merge to define independent genomic loci.
+    Optimized implementation with chromosome integer conversion and vectorized boundary calculation.
     
     Merging strategy:
-    1. Sort SNPs by chromosome and position
-    2. For each chromosome, iterate through SNPs
-    3. If current SNP window overlaps with current locus, merge them
-    4. Update locus boundaries to cover all merged SNPs
-    5. If no overlap, start a new locus
+    1. Convert CHR to integer (X->23, Y->24) for proper sorting
+    2. Sort SNPs by chromosome and position
+    3. Assign Locus_ID based on window overlap
+    4. Calculate final locus boundaries via groupby aggregation
     
     Args:
         lead_snps_df: DataFrame with CHR, BP, Window_Start, Window_End columns
@@ -296,56 +301,67 @@ def greedy_merge_loci(lead_snps_df, logger):
     Returns:
         DataFrame with added Locus_ID, Locus_Start, Locus_End columns
     """
-    df_sorted = lead_snps_df.sort_values(['CHR', 'BP']).reset_index(drop=True)
+    df = lead_snps_df.copy()
+    
+    def chr_to_int(chr_val):
+        """Convert chromosome string to integer for proper sorting."""
+        chr_str = str(chr_val).upper().strip()
+        if chr_str == 'X':
+            return 23
+        elif chr_str == 'Y':
+            return 24
+        elif chr_str == 'MT' or chr_str == 'M':
+            return 25
+        else:
+            try:
+                return int(chr_str)
+            except ValueError:
+                return 99
+    
+    df['CHR_int'] = df['CHR'].apply(chr_to_int)
+    df_sorted = df.sort_values(['CHR_int', 'BP']).reset_index(drop=True)
     
     locus_id = 1
     locus_ids = []
-    locus_starts = []
-    locus_ends = []
     
-    current_locus_start = None
     current_locus_end = None
     current_chr = None
     
     for i in range(len(df_sorted)):
-        snp_chr = df_sorted.loc[i, 'CHR']
+        snp_chr = df_sorted.loc[i, 'CHR_int']
         snp_start = df_sorted.loc[i, 'Window_Start']
         snp_end = df_sorted.loc[i, 'Window_End']
         
         if i == 0:
             current_chr = snp_chr
-            current_locus_start = snp_start
             current_locus_end = snp_end
             locus_ids.append(f'LN{locus_id:03d}')
-            locus_starts.append(current_locus_start)
-            locus_ends.append(current_locus_end)
             continue
         
         if snp_chr != current_chr:
             locus_id += 1
             current_chr = snp_chr
-            current_locus_start = snp_start
             current_locus_end = snp_end
             locus_ids.append(f'LN{locus_id:03d}')
-            locus_starts.append(current_locus_start)
-            locus_ends.append(current_locus_end)
         else:
             if snp_start <= current_locus_end:
                 current_locus_end = max(current_locus_end, snp_end)
                 locus_ids.append(f'LN{locus_id:03d}')
-                locus_starts.append(current_locus_start)
-                locus_ends.append(current_locus_end)
             else:
                 locus_id += 1
-                current_locus_start = snp_start
                 current_locus_end = snp_end
                 locus_ids.append(f'LN{locus_id:03d}')
-                locus_starts.append(current_locus_start)
-                locus_ends.append(current_locus_end)
     
     df_sorted['Locus_ID'] = locus_ids
-    df_sorted['Locus_Start'] = locus_starts
-    df_sorted['Locus_End'] = locus_ends
+    
+    locus_boundaries = df_sorted.groupby('Locus_ID').agg({
+        'Window_Start': 'min',
+        'Window_End': 'max'
+    }).rename(columns={'Window_Start': 'Locus_Start', 'Window_End': 'Locus_End'})
+    
+    df_sorted = df_sorted.merge(locus_boundaries, on='Locus_ID', how='left')
+    
+    df_sorted = df_sorted.drop(columns=['CHR_int'])
     
     return df_sorted
 
@@ -353,6 +369,7 @@ def greedy_merge_loci(lead_snps_df, logger):
 def select_index_snp(locus_snps_df, meta_index):
     """
     Select the index SNP for a locus using pre-built index.
+    Vectorized implementation using pandas .map() operations.
     
     Selection priority:
     1. If CROSS analysis SNPs present, select the one with smallest CROSS P-value from META results
@@ -370,43 +387,52 @@ def select_index_snp(locus_snps_df, meta_index):
     if len(cross_snps) > 0:
         cross_analyses = ['METAL_CROSS', 'MRMEGA_CROSS']
         
-        min_p = float('inf')
-        best_snp = None
+        best_p = float('inf')
+        best_idx = None
         
         for analysis in cross_analyses:
-            if analysis in meta_index:
-                analysis_cross_snps = cross_snps[cross_snps['Analysis'] == analysis]
-                
-                for _, snp_row in analysis_cross_snps.iterrows():
-                    rsid = snp_row['rsid']
-                    if rsid in meta_index[analysis]:
-                        p_val = meta_index[analysis][rsid]['P_value']
-                        if p_val < min_p:
-                            min_p = p_val
-                            best_snp = snp_row
+            if analysis not in meta_index:
+                continue
+            
+            analysis_cross_snps = cross_snps[cross_snps['Analysis'] == analysis].copy()
+            
+            if len(analysis_cross_snps) == 0:
+                continue
+            
+            analysis_cross_snps['meta_P'] = analysis_cross_snps['rsid'].map(
+                lambda rsid: meta_index[analysis].get(rsid, {}).get('P_value', float('inf'))
+            )
+            
+            min_idx = analysis_cross_snps['meta_P'].idxmin()
+            min_p = analysis_cross_snps.loc[min_idx, 'meta_P']
+            
+            if min_p < best_p:
+                best_p = min_p
+                best_idx = min_idx
         
-        if best_snp is not None:
-            return best_snp
+        if best_idx is not None:
+            return locus_snps_df.loc[best_idx]
         
         index_snp = cross_snps.loc[cross_snps['P'].idxmin()]
     else:
-        min_p_value = float('inf')
-        best_snp = None
+        locus_snps_copy = locus_snps_df.copy()
         
-        for _, snp_row in locus_snps_df.iterrows():
-            analysis = snp_row['Analysis']
-            rsid = snp_row['rsid']
+        locus_snps_copy['meta_P'] = float('inf')
+        
+        for analysis in meta_index.keys():
+            analysis_mask = locus_snps_copy['Analysis'] == analysis
             
-            if analysis in meta_index and rsid in meta_index[analysis]:
-                p_val = meta_index[analysis][rsid]['P_value']
-                if p_val < min_p_value:
-                    min_p_value = p_val
-                    best_snp = snp_row
+            if analysis_mask.sum() > 0:
+                locus_snps_copy.loc[analysis_mask, 'meta_P'] = locus_snps_copy.loc[analysis_mask, 'rsid'].map(
+                    lambda rsid: meta_index[analysis].get(rsid, {}).get('P_value', float('inf'))
+                )
         
-        if best_snp is not None:
-            index_snp = best_snp
+        valid_meta_p = locus_snps_copy['meta_P'] < float('inf')
+        
+        if valid_meta_p.any():
+            index_snp = locus_snps_copy.loc[locus_snps_copy['meta_P'].idxmin()]
         else:
-            index_snp = locus_snps_df.loc[locus_snps_df['P'].idxmin()]
+            index_snp = locus_snps_copy.loc[locus_snps_copy['P'].idxmin()]
     
     return index_snp
 
@@ -414,6 +440,7 @@ def select_index_snp(locus_snps_df, meta_index):
 def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_index_analysis):
     """
     Extract lead SNPs and their P-values for a specific analysis within a locus using index.
+    Vectorized implementation using pandas .map() operations.
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
@@ -423,29 +450,21 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_index_analysis)
     Returns:
         Tuple of (rsid_string, P_string) where multiple values are separated by semicolons
     """
-    analysis_snps = locus_snps_df[locus_snps_df['Analysis'] == analysis_name]
+    analysis_snps = locus_snps_df[locus_snps_df['Analysis'] == analysis_name].copy()
     
     if len(analysis_snps) == 0:
         return 'NA', 'NA'
     
-    snp_p_pairs = []
+    analysis_snps['meta_P'] = analysis_snps['rsid'].map(
+        lambda rsid: meta_index_analysis.get(rsid, {}).get('P_value', None)
+    )
     
-    for _, snp_row in analysis_snps.iterrows():
-        rsid = snp_row['rsid']
-        
-        if rsid in meta_index_analysis:
-            p_value = meta_index_analysis[rsid]['P_value']
-            snp_p_pairs.append((rsid, p_value))
-        else:
-            snp_p_pairs.append((rsid, snp_row['P']))
+    analysis_snps['P_for_sort'] = analysis_snps['meta_P'].fillna(analysis_snps['P'])
     
-    snp_p_pairs_sorted = sorted(snp_p_pairs, key=lambda x: x[1])
+    analysis_snps = analysis_snps.sort_values('P_for_sort')
     
-    rsid_list = [pair[0] for pair in snp_p_pairs_sorted]
-    p_list = [pair[1] for pair in snp_p_pairs_sorted]
-    
-    rsid_str = ';'.join(rsid_list)
-    p_str = ';'.join([f"{p:.2e}" for p in p_list])
+    rsid_str = ';'.join(analysis_snps['rsid'].astype(str))
+    p_str = ';'.join(analysis_snps['P_for_sort'].apply(lambda x: f"{x:.2e}"))
     
     return rsid_str, p_str
 
@@ -500,31 +519,17 @@ def annotate_locus_with_meta_stats(locus_snps_df, meta_index):
     return locus_info
 
 
-def annotate_locus_worker(args):
-    """
-    Worker function for parallel locus annotation.
-    
-    Args:
-        args: Tuple of (locus_id, merged_snps_subset, meta_index)
-        
-    Returns:
-        Dict containing locus annotation
-    """
-    locus_id, locus_snps_df, meta_index = args
-    return annotate_locus_with_meta_stats(locus_snps_df, meta_index)
-
-
 def main():
     """
     Main workflow for merging independent loci across meta-analyses.
-    Optimized for 64-core 128GB RAM server with parallel processing and chunked I/O.
+    Optimized for 148 loci with vectorized operations and serial processing.
     
     Pipeline:
     1. Load clumped results from multiple formats (annotated and original PLINK)
     2. Load original meta-analysis results for annotation (chunked reading)
     3. Initialize genomic windows for each lead SNP
-    4. Perform greedy merging to define independent loci
-    5. Annotate each locus with comprehensive statistics (parallel processing)
+    4. Perform greedy merging to define independent loci (with CHR integer sorting)
+    5. Annotate each locus with comprehensive statistics (serial loop for small dataset)
     6. Export final locus table
     """
     output_dir = Path("result/clumping")
@@ -533,8 +538,7 @@ def main():
     logger = setup_logging(output_dir)
     logger.info("=" * 70)
     logger.info("Independent loci merging pipeline started")
-    logger.info(f"Server resources: 64 cores, 128GB RAM")
-    logger.info(f"Using {N_CORES} cores for parallel processing")
+    logger.info("Optimized for vectorized operations and serial processing")
     logger.info("=" * 70)
     
     clumped_configs = [
@@ -584,7 +588,7 @@ def main():
                 logger.error(f"{analysis_label} requires meta file for coordinate mapping: {meta_file}")
                 continue
             
-            logger.info(f"Building coordinate mapping from {meta_file} (chunked reading)")
+            logger.info(f"Building coordinate mapping from {meta_file} (vectorized reading)")
             meta_coord_dict = build_meta_coord_dict(meta_file, logger)
             logger.info(f"Coordinate mapping built: {len(meta_coord_dict)} rsIDs")
             
@@ -626,25 +630,20 @@ def main():
     windowed_snps = initialize_windows(combined_snps, window_size=250000)
     logger.info(f"Windows initialized for {len(windowed_snps)} SNPs")
     
-    logger.info("Performing greedy merging to define independent loci")
+    logger.info("Performing greedy merging to define independent loci (with CHR integer sorting)")
     merged_snps = greedy_merge_loci(windowed_snps, logger)
     
     n_loci = merged_snps['Locus_ID'].nunique()
     logger.info(f"Independent loci identified: {n_loci}")
     
-    logger.info(f"Annotating {n_loci} loci with meta-analysis statistics in parallel")
+    logger.info(f"Annotating {n_loci} loci with meta-analysis statistics (serial processing)")
     
-    # Prepare data for parallel processing
-    locus_ids = merged_snps['Locus_ID'].unique()
-    worker_args = []
+    locus_annotations = []
     
-    for locus_id in locus_ids:
+    for locus_id in merged_snps['Locus_ID'].unique():
         locus_snps = merged_snps[merged_snps['Locus_ID'] == locus_id]
-        worker_args.append((locus_id, locus_snps, meta_index))
-    
-    # Parallel annotation
-    with Pool(processes=N_CORES) as pool:
-        locus_annotations = pool.map(annotate_locus_worker, worker_args)
+        locus_info = annotate_locus_with_meta_stats(locus_snps, meta_index)
+        locus_annotations.append(locus_info)
     
     locus_table = pd.DataFrame(locus_annotations)
     logger.info(f"Locus table constructed: {len(locus_table)} loci")
