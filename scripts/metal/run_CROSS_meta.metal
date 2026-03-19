@@ -7,6 +7,9 @@ SCHEME STDERR
 OVERLAP OFF
 TRACKPOSITIONS ON
 
+CHROMOSOMELABEL CHR
+POSITIONLABEL POS
+
 MARKER SNP
 ALLELE EA NEA
 FREQ FREQ
@@ -20,7 +23,7 @@ PROCESS data/summary/harmonized_data/harmonized/TPMI_clear.txt
 PROCESS data/summary/harmonized_data/harmonized/finngen_clear.txt
 PROCESS data/summary/harmonized_data/harmonized/PCG_UKB_clear.txt
 
-OUTFILE result/metal/CROSS_ANCESTRY_MDD_meta_ .tbl
+OUTFILE result/metal/CROSS_ANCESTRY_MDD_meta .tbl   
 ANALYZE HETEROGENEITY
 
 QUIT

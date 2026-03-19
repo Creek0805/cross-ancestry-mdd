@@ -5,7 +5,11 @@
 
 SCHEME STDERR
 OVERLAP OFF
+
 TRACKPOSITIONS ON
+
+CHROMOSOMELABEL CHR
+POSITIONLABEL POS
 
 MARKER SNP
 ALLELE EA NEA
@@ -18,7 +22,7 @@ WEIGHT N
 PROCESS data/summary/harmonized_data/harmonized/finngen_clear.txt
 PROCESS data/summary/harmonized_data/harmonized/PCG_UKB_clear.txt
 
-OUTFILE result/metal/EUR_MDD_meta_ .tbl
+OUTFILE result/metal/EUR_MDD_meta .tbl 
 ANALYZE HETEROGENEITY
 
 QUIT
