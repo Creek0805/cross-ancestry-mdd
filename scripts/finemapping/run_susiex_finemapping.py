@@ -345,7 +345,7 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
               output_prefix: Path, chrom: str, start: int, end: int,
               logger: logging.Logger) -> bool:
     """
-    Run SuSiEx fine-mapping with complete parameter set.
+    Run SuSiEx fine-mapping with complete parameter set and enhanced error capture.
     
     Args:
         eur_sumstats: EUR summary statistics file
@@ -361,6 +361,20 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     Returns:
         True if successful, False otherwise
     """
+    for f in [eur_sumstats, eas_sumstats, eur_ld, eas_ld]:
+        if not f.exists():
+            logger.error(f"Input file missing: {f}")
+            return False
+        if f.stat().st_size == 0:
+            logger.error(f"Input file empty: {f}")
+            return False
+    
+    logger.debug(f"Input file validation passed:")
+    logger.debug(f"  EUR sumstats: {eur_sumstats} ({eur_sumstats.stat().st_size} bytes)")
+    logger.debug(f"  EAS sumstats: {eas_sumstats} ({eas_sumstats.stat().st_size} bytes)")
+    logger.debug(f"  EUR LD: {eur_ld} ({eur_ld.stat().st_size} bytes)")
+    logger.debug(f"  EAS LD: {eas_ld} ({eas_ld.stat().st_size} bytes)")
+    
     cmd = [
         str(SUSIEX_BIN),
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
@@ -379,14 +393,40 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     
     logger.debug(f"SuSiEx command: {' '.join(cmd)}")
     
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True
+    )
+    
+    logger.debug(f"SuSiEx return code: {result.returncode}")
+    logger.debug(f"SuSiEx full output:\n{result.stdout}")
     
     if result.returncode != 0:
-        logger.error(f"SuSiEx failed: {result.stderr}")
+        logger.error(f"SuSiEx failed with return code {result.returncode}")
+        logger.error(f"Full output: {result.stdout}")
         return False
     
-    logger.debug(f"SuSiEx completed: {output_prefix}")
-    logger.debug(f"SuSiEx stdout:\n{result.stdout}")
+    expected_outputs = [
+        output_prefix.parent / f"{output_prefix.name}.txt",
+        output_prefix.parent / f"{output_prefix.name}_cs.txt",
+        output_prefix.parent / f"{output_prefix.name}.log"
+    ]
+    
+    found_output = False
+    for expected_file in expected_outputs:
+        if expected_file.exists():
+            logger.debug(f"SuSiEx output found: {expected_file}")
+            found_output = True
+    
+    if not found_output:
+        logger.error(f"SuSiEx completed but no expected output files found")
+        logger.error(f"Expected files: {expected_outputs}")
+        logger.error(f"Files in output dir: {list(output_prefix.parent.glob('*'))}")
+        return False
+    
+    logger.debug(f"SuSiEx completed successfully: {output_prefix}")
     
     return True
 
@@ -481,7 +521,7 @@ def process_single_locus(args):
         
         output_prefix = locus_dir / f"{locus_id}_susiex"
         
-        logger.debug(f"[{locus_id}] Step 4: Running SuSiEx with complete parameters")
+        logger.debug(f"[{locus_id}] Step 4: Running SuSiEx with enhanced error capture")
         if not run_susiex(eur_harmonized, eas_harmonized, eur_ld_file, eas_ld_file,
                          output_prefix, chrom, start, end, logger):
             return (locus_id, False, "SuSiEx failed")
@@ -506,7 +546,7 @@ def main():
          b. Identify common SNPs
          c. Harmonize alleles (vectorized)
          d. Extract LD matrices (single-threaded PLINK)
-         e. Run SuSiEx with complete parameters
+         e. Run SuSiEx with enhanced error capture
       4. Collect and report results
     """
     logger = setup_logging(OUTPUT_DIR)
