@@ -33,8 +33,8 @@ import pandas as pd
 # Configuration
 # ---------------------------------------------------------------------------
 
-BFILE     = Path("ref_data/plink2_1kg/MixedPanel_rsid")
-PLINK_BIN = "software/plink_projects/plink"
+BFILE      = Path("ref_data/plink2_1kg/MixedPanel_rsid")
+PLINK_BIN  = "software/plink_projects/plink"
 OUTPUT_DIR = Path("result/clumping")
 
 CLUMP_P1  = "5e-8"
@@ -400,4 +400,5 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
         )
 
     # Reorder: annotation columns immediately follow the PLINK SNP/BP/P columns.
-    front_cols =
+    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P', 'rsid', 'chr', 'pos', 'ref', 'alt']
+    remaining  = [c for c in annotated.columns if
