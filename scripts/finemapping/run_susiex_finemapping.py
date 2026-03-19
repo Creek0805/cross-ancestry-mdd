@@ -39,6 +39,7 @@ BFILE_EUR = Path("ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped")
 BFILE_EAS = Path("ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped")
 
 SUSIEX_BIN = Path("software/SuSiEx/bin_static/SuSiEx")
+PLINK_BIN = Path("software/SuSiEx/utilities/plink")  
 
 OUTPUT_DIR = Path("result/finemapping")
 
@@ -352,29 +353,30 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     logger.debug(f"EAS harmonized file first 3 rows:")
     logger.debug(f"\n{eas_df_check.to_string()}")
     logger.debug(f"EAS columns: {list(eas_df_check.columns)}")
-    
+  
     cmd = [
-        str(SUSIEX_BIN),
-        "--sst_file", f"{eur_sumstats},{eas_sumstats}",
-        "--ref_file", f"{eur_bfile},{eas_bfile}",
-        "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
-        "--pop", "EUR,EAS",
-        "--chr", str(chrom),
-        "--bp", f"{start},{end}",
-        "--snp_col", "1,1",
-        "--chr_col", "2,2",
-        "--bp_col", "3,3",
-        "--a1_col", "4,4",
-        "--a2_col", "5,5",
-        "--eff_col", "6,6",
-        "--se_col", "7,7",
-        "--pval_col", "8,8",
-        "--n_sig", "5",
-        "--pval_thresh", "1",
-        "--maf", "0.01",
-        "--max_iter", "100",
-        "--out_dir", str(output_prefix.parent),
-        "--out_name", output_prefix.name
+       str(SUSIEX_BIN),
+    "--sst_file", f"{eur_sumstats},{eas_sumstats}",
+    "--ref_file", f"{eur_bfile},{eas_bfile}",
+    "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
+    "--plink", str(PLINK_BIN),
+    "--chr", str(chrom),
+    "--bp", f"{start},{end}",
+    "--snp_col",  "1,1",   # ← 1-based: 第1列 = SNP
+    "--chr_col",  "2,2",   # ← 第2列 = CHR
+    "--bp_col",   "3,3",   # ← 第3列 = BP
+    "--a1_col",   "4,4",   # ← 第4列 = A1
+    "--a2_col",   "5,5",   # ← 第5列 = A2
+    "--eff_col",  "6,6",   # ← 第6列 = BETA
+    "--se_col",   "7,7",   # ← 第7列 = SE
+    "--pval_col", "8,8",   # ← 第8列 = P
+    "--n_sig", "5",
+    "--pval_thresh", "1",
+    "--maf", "0.01",
+    "--max_iter", "100",
+    "--threads", "1",
+    "--out_dir", str(output_prefix.parent),
+    "--out_name", output_prefix.name
     ]
     
     logger.debug(f"SuSiEx command with explicit column indices (1-based):")
