@@ -33,20 +33,20 @@ import pandas as pd
 # Configuration
 # ---------------------------------------------------------------------------
 
-BFILE        = Path("ref_data/plink2_1kg/MixedPanel_rsid")
-PLINK_BIN    = "software/plink_projects/plink"
-OUTPUT_DIR   = Path("result/clumping")
+BFILE     = Path("ref_data/plink2_1kg/MixedPanel_rsid")
+PLINK_BIN = "software/plink_projects/plink"
+OUTPUT_DIR = Path("result/clumping")
 
-CLUMP_P1     = "5e-8"
-CLUMP_P2     = "0.05"
-CLUMP_R2     = "0.1"
-CLUMP_KB     = "500"
+CLUMP_P1  = "5e-8"
+CLUMP_P2  = "0.05"
+CLUMP_R2  = "0.1"
+CLUMP_KB  = "500"
 
 # Meta-analysis result files and their column mappings.
 ANALYSES = [
     {
         "label"     : "METAL_CROSS",
-        "file"      : Path("/home/wangwenhao/Workspace/projects/MDD_meta/result/metal/CROSS_ANCESTRY_MDD_metal.tbl"),
+        "file"      : Path("result/metal/CROSS_ANCESTRY_MDD_metal.tbl"),
         "snp_field" : "MarkerName",
         "chr_field" : "Chromosome",
         "pos_field" : "Position",
@@ -56,7 +56,7 @@ ANALYSES = [
     },
     {
         "label"     : "MRMEGA_CROSS",
-        "file"      : Path("/home/wangwenhao/Workspace/projects/MDD_meta/result/mrmega/mrmega_cleaned.result"),
+        "file"      : Path("result/mrmega/mrmega_cleaned.result"),
         "snp_field" : "MarkerName",
         "chr_field" : "Chromosome",
         "pos_field" : "Position",
@@ -295,7 +295,10 @@ def load_and_reformat(analysis: dict, bim_index: dict,
         'P'  : df_matched[p_field],
     })
     plink_df.to_csv(tmp_file, sep='\t', index=False)
-    logger.info(f"[{label}] Temporary PLINK input written: {tmp_file} ({len(plink_df)} rows)")
+    logger.info(
+        f"[{label}] Temporary PLINK input written: "
+        f"{tmp_file} ({len(plink_df)} rows)"
+    )
 
     return tmp_file, id_map
 
@@ -397,34 +400,4 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
         )
 
     # Reorder: annotation columns immediately follow the PLINK SNP/BP/P columns.
-    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P', 'rsid', 'chr', 'pos', 'ref', 'alt']
-    remaining  = [c for c in annotated.columns if c not in front_cols]
-    col_order  = [c for c in front_cols if c in annotated.columns] + remaining
-    annotated  = annotated[col_order]
-
-    return annotated
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    logger = setup_logging(OUTPUT_DIR)
-
-    logger.info("=== Trans-ancestry meta-analysis clumping pipeline started ===")
-    logger.info(f"Reference panel  : {BFILE}")
-    logger.info(f"Output directory : {OUTPUT_DIR}")
-    logger.info(
-        f"Clumping parameters: p1={CLUMP_P1}, p2={CLUMP_P2}, "
-        f"r2={CLUMP_R2}, kb={CLUMP_KB}"
-    )
-
-    # Build BIM index once; shared across all analyses.
-    bim_index = build_bim_index(BFILE, logger)
-    if not bim_index:
-        logger.error("BIM index construction failed. Exiting.")
-        sys.exit(1)
-
-    # Use a single persistent temporary directory for all
+    front_cols =
