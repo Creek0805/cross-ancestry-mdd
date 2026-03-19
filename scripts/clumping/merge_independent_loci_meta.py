@@ -69,6 +69,57 @@ def parse_clumped_annotated(clumped_file, analysis_label):
     return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
 
 
+def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict):
+    """
+    Parse original PLINK .clumped file (rsID format in SNP column).
+    
+    Args:
+        clumped_file: Path to .clumped file
+        analysis_label: Analysis label (e.g., 'METAL_EUR')
+        meta_coord_dict: Dict mapping rsid to (chr, pos) from meta file
+        
+    Returns:
+        DataFrame with columns: rsid, SNP (same as rsid), CHR, BP, P, chr, pos, ref, alt, Analysis
+    """
+    if not clumped_file.exists():
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+    
+    df = pd.read_csv(clumped_file, sep=r'\s+', dtype=str)
+    
+    if df.empty:
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+    
+    required_cols = ['CHR', 'SNP', 'BP', 'P']
+    for col in required_cols:
+        if col not in df.columns:
+            raise ValueError(f"Required column '{col}' not found in {clumped_file}")
+    
+    df['rsid'] = df['SNP']
+    df['Analysis'] = analysis_label
+    df['BP'] = df['BP'].astype(int)
+    df['P'] = df['P'].astype(float)
+    
+    chr_list = []
+    pos_list = []
+    for rsid in df['rsid']:
+        if rsid in meta_coord_dict:
+            chr_val, pos_val = meta_coord_dict[rsid]
+            chr_list.append(str(chr_val))
+            pos_list.append(int(pos_val))
+        else:
+            chr_list.append(None)
+            pos_list.append(None)
+    
+    df['chr'] = chr_list
+    df['pos'] = pos_list
+    df['ref'] = None
+    df['alt'] = None
+    
+    df = df.dropna(subset=['chr', 'pos'])
+    
+    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
+
+
 def load_meta_results(meta_file, analysis_type):
     """
     Load META analysis results to extract effect size, p-values, and other statistics.
@@ -99,6 +150,32 @@ def load_meta_results(meta_file, analysis_type):
         return df[['rsid', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het']]
     
     return pd.DataFrame()
+
+
+def build_meta_coord_dict(meta_file):
+    """
+    Build coordinate mapping from METAL meta file for rsID-based clumped files.
+    
+    Args:
+        meta_file: Path to METAL result file
+        
+    Returns:
+        Dict mapping rsid to (chr, pos)
+    """
+    df = pd.read_csv(meta_file, sep='\t', dtype=str)
+    df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
+    
+    coord_dict = {}
+    for _, row in df.iterrows():
+        rsid = str(row['MarkerName']).strip()
+        chr_val = str(row['Chromosome']).strip()
+        try:
+            pos_val = int(float(row['Position']))
+            coord_dict[rsid] = (chr_val, pos_val)
+        except (ValueError, TypeError):
+            continue
+    
+    return coord_dict
 
 
 def build_meta_index(meta_data_dict):
@@ -364,7 +441,7 @@ def main():
     Main workflow for merging independent loci across meta-analyses.
     
     Pipeline:
-    1. Load clumped results from run_trans_ancestry_clumping.py outputs
+    1. Load clumped results from multiple formats (annotated and original PLINK)
     2. Load original meta-analysis results for annotation
     3. Initialize genomic windows for each lead SNP
     4. Perform greedy merging to define independent loci
@@ -379,27 +456,62 @@ def main():
     logger.info("Independent loci merging pipeline started")
     logger.info("=" * 70)
     
-    clumped_files = {
-        'METAL_CROSS': output_dir / "METAL_CROSS_clumped_annotated.txt",
-        'MRMEGA_CROSS': output_dir / "MRMEGA_CROSS_clumped_annotated.txt",
-    }
+    clumped_configs = [
+        {
+            'label': 'METAL_CROSS',
+            'file': output_dir / "METAL_CROSS_clumped_annotated.txt",
+            'format': 'annotated',
+        },
+        {
+            'label': 'MRMEGA_CROSS',
+            'file': output_dir / "MRMEGA_CROSS_clumped_annotated.txt",
+            'format': 'annotated',
+        },
+        {
+            'label': 'METAL_EUR',
+            'file': output_dir / "METAL_EUR.clumped",
+            'format': 'plink',
+            'meta_file': Path("result/metal/EUR_MDD_metal.tbl"),
+        },
+    ]
     
     meta_files = {
         'METAL_CROSS': Path("result/metal/CROSS_ANCESTRY_MDD_metal.tbl"),
         'MRMEGA_CROSS': Path("result/mrmega/mrmega_cleaned.result"),
+        'METAL_EUR': Path("result/metal/EUR_MDD_metal.tbl"),
     }
     
-    logger.info("Loading clumped results from run_trans_ancestry_clumping.py outputs")
+    logger.info("Loading clumped results from multiple formats")
     all_lead_snps = []
     
-    for analysis_label, clumped_file in clumped_files.items():
+    for config in clumped_configs:
+        analysis_label = config['label']
+        clumped_file = config['file']
+        file_format = config['format']
+        
         logger.info(f"Processing {analysis_label}: {clumped_file}")
         
         if not clumped_file.exists():
             logger.warning(f"{analysis_label} clumped file not found: {clumped_file}")
             continue
         
-        df = parse_clumped_annotated(clumped_file, analysis_label)
+        if file_format == 'annotated':
+            df = parse_clumped_annotated(clumped_file, analysis_label)
+        elif file_format == 'plink':
+            meta_file = config.get('meta_file')
+            if not meta_file or not meta_file.exists():
+                logger.error(f"{analysis_label} requires meta file for coordinate mapping: {meta_file}")
+                continue
+            
+            logger.info(f"Building coordinate mapping from {meta_file}")
+            meta_coord_dict = build_meta_coord_dict(meta_file)
+            logger.info(f"Coordinate mapping built: {len(meta_coord_dict)} rsIDs")
+            
+            df = parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict)
+        else:
+            logger.error(f"Unknown format '{file_format}' for {analysis_label}")
+            continue
+        
         logger.info(f"{analysis_label}: loaded {len(df)} lead SNPs")
         
         if len(df) > 0:
