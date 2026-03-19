@@ -78,9 +78,15 @@ def run_plink_clumping(plink_bin, bfile, clump_file, snp_field, p_field, output_
 def main():
     """
     Main function to run clumping on all META analysis results.
+
+    Reference panel assignment strategy:
+      - EUR-only analyses use the EUR-specific 1000G reference panel.
+      - Cross-ancestry (CROSS) and MR-MEGA analyses use the mixed-ancestry panel
+        (503 EUR + 90 JPT + 139 CHB/CHS) to reflect their multi-population LD structure.
     """
     plink_bin = Path('software/plink_projects/plink')
     ref_data_dir = Path('ref_data/1000G_Phase3')
+    mixed_panel = Path('ref_data/plink2_1kg/MixedPanel_503EUR_90JPT_139CHBCHS_hg38')
     output_dir = Path('result/clumping')
     output_dir.mkdir(parents=True, exist_ok=True)
     
@@ -88,7 +94,8 @@ def main():
     
     logger.info("Starting META results clumping pipeline")
     logger.info(f"PLINK binary: {plink_bin}")
-    logger.info(f"Reference data directory: {ref_data_dir}")
+    logger.info(f"EUR reference data directory: {ref_data_dir}")
+    logger.info(f"Mixed-ancestry reference panel: {mixed_panel}")
     logger.info(f"Output directory: {output_dir}")
     
     tasks = [
@@ -109,17 +116,19 @@ def main():
             'output_prefix': output_dir / 'EAS_MDD_clumped'
         },
         {
+            # Cross-ancestry meta-analysis: use mixed-ancestry reference panel.
             'name': 'METAL_CROSS',
             'input_file': Path('result/metal/CROSS_ANCESTRY_MDD_meta_1.tbl'),
-            'bfile': ref_data_dir / '1000G_EUR_Phase3_deduped',
+            'bfile': mixed_panel,
             'snp_field': 'MarkerName',
             'p_field': 'P-value',
             'output_prefix': output_dir / 'CROSS_ANCESTRY_MDD_clumped'
         },
         {
+            # MR-MEGA is a multi-ancestry method: use mixed-ancestry reference panel.
             'name': 'MR-MEGA',
             'input_file': Path('result/mrmega/mrmega_cleaned.result'),
-            'bfile': ref_data_dir / '1000G_EUR_Phase3_deduped',
+            'bfile': mixed_panel,
             'snp_field': 'MarkerName',
             'p_field': 'P-value_association',
             'output_prefix': output_dir / 'mrmega_clumped'
