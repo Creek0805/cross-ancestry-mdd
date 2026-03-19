@@ -358,9 +358,17 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
         "--ref_file", f"{eur_bfile},{eas_bfile}",
         "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
+        "--pop", "EUR,EAS",
         "--chr", str(chrom),
         "--bp", f"{start},{end}",
-        "--pop", "EUR,EAS",
+        "--snp_col", "1,1",
+        "--chr_col", "2,2",
+        "--bp_col", "3,3",
+        "--a1_col", "4,4",
+        "--a2_col", "5,5",
+        "--eff_col", "6,6",
+        "--se_col", "7,7",
+        "--pval_col", "8,8",
         "--n_sig", "5",
         "--pval_thresh", "1",
         "--maf", "0.01",
@@ -369,7 +377,7 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         "--out_name", output_prefix.name
     ]
     
-    logger.debug(f"SuSiEx command (without explicit column indices):")
+    logger.debug(f"SuSiEx command with explicit column indices (1-based):")
     logger.debug(f"{' '.join(cmd)}")
     
     result = subprocess.run(
