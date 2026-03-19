@@ -37,13 +37,14 @@ def setup_logging(output_dir):
     return logger
 
 
-def parse_clumped_annotated(clumped_file, analysis_label):
+def parse_clumped_annotated(clumped_file, analysis_label, logger):
     """
     Parse annotated clumped file from run_trans_ancestry_clumping.py output.
     
     Args:
         clumped_file: Path to {label}_clumped_annotated.txt file
         analysis_label: Analysis label (e.g., 'METAL_CROSS', 'MRMEGA_CROSS')
+        logger: Logger instance
         
     Returns:
         DataFrame with columns: rsid, SNP (BIM ID), CHR, BP, P, chr, pos, ref, alt, Analysis
@@ -61,6 +62,18 @@ def parse_clumped_annotated(clumped_file, analysis_label):
         if col not in df.columns:
             raise ValueError(f"Required column '{col}' not found in {clumped_file}")
     
+    n_raw = len(df)
+    
+    df = df.dropna(subset=['rsid', 'SNP', 'chr', 'pos'])
+    
+    n_dropped = n_raw - len(df)
+    if n_dropped > 0:
+        logger.warning(f"[{analysis_label}] Dropped {n_dropped} rows with missing rsid/SNP/chr/pos")
+    
+    if df.empty:
+        logger.warning(f"[{analysis_label}] No valid rows after filtering missing coordinates")
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+    
     df['Analysis'] = analysis_label
     df['BP'] = df['BP'].astype(int)
     df['P'] = df['P'].astype(float)
@@ -69,7 +82,7 @@ def parse_clumped_annotated(clumped_file, analysis_label):
     return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
 
 
-def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict):
+def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
     """
     Parse original PLINK .clumped file (rsID format in SNP column).
     
@@ -77,6 +90,7 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict):
         clumped_file: Path to .clumped file
         analysis_label: Analysis label (e.g., 'METAL_EUR')
         meta_coord_dict: Dict mapping rsid to (chr, pos) from meta file
+        logger: Logger instance
         
     Returns:
         DataFrame with columns: rsid, SNP (same as rsid), CHR, BP, P, chr, pos, ref, alt, Analysis
@@ -101,6 +115,8 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict):
     
     chr_list = []
     pos_list = []
+    n_unmatched = 0
+    
     for rsid in df['rsid']:
         if rsid in meta_coord_dict:
             chr_val, pos_val = meta_coord_dict[rsid]
@@ -109,13 +125,22 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict):
         else:
             chr_list.append(None)
             pos_list.append(None)
+            n_unmatched += 1
     
     df['chr'] = chr_list
     df['pos'] = pos_list
     df['ref'] = None
     df['alt'] = None
     
+    n_before = len(df)
     df = df.dropna(subset=['chr', 'pos'])
+    n_after = len(df)
+    
+    if n_unmatched > 0:
+        logger.warning(
+            f"[{analysis_label}] {n_unmatched} SNPs could not be mapped to coordinates, "
+            f"{n_before - n_after} rows dropped"
+        )
     
     return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
 
@@ -496,7 +521,7 @@ def main():
             continue
         
         if file_format == 'annotated':
-            df = parse_clumped_annotated(clumped_file, analysis_label)
+            df = parse_clumped_annotated(clumped_file, analysis_label, logger)
         elif file_format == 'plink':
             meta_file = config.get('meta_file')
             if not meta_file or not meta_file.exists():
@@ -507,7 +532,7 @@ def main():
             meta_coord_dict = build_meta_coord_dict(meta_file)
             logger.info(f"Coordinate mapping built: {len(meta_coord_dict)} rsIDs")
             
-            df = parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict)
+            df = parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger)
         else:
             logger.error(f"Unknown format '{file_format}' for {analysis_label}")
             continue
