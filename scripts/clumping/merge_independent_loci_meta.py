@@ -37,45 +37,36 @@ def setup_logging(output_dir):
     return logger
 
 
-def parse_plink_clumped(clumped_file):
+def parse_clumped_annotated(clumped_file, analysis_label):
     """
-    Parse PLINK .clumped file to extract lead SNPs.
+    Parse annotated clumped file from run_trans_ancestry_clumping.py output.
     
     Args:
-        clumped_file: Path to .clumped file
+        clumped_file: Path to {label}_clumped_annotated.txt file
+        analysis_label: Analysis label (e.g., 'METAL_CROSS', 'MRMEGA_CROSS')
         
     Returns:
-        DataFrame with columns: SNP, CHR, BP, P
+        DataFrame with columns: rsid, SNP (BIM ID), CHR, BP, P, chr, pos, ref, alt, Analysis
     """
     if not clumped_file.exists():
-        return pd.DataFrame(columns=['SNP', 'CHR', 'BP', 'P'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
     
-    with open(clumped_file, 'r') as f:
-        lines = f.readlines()
+    df = pd.read_csv(clumped_file, sep='\t', dtype=str)
     
-    lead_snps = []
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith('CHR'):
-            continue
-        
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        
-        chr_val = parts[0]
-        snp = parts[2]
-        bp = int(parts[3])
-        p_val = float(parts[4])
-        
-        lead_snps.append({
-            'SNP': snp,
-            'CHR': chr_val,
-            'BP': bp,
-            'P': p_val
-        })
+    if df.empty:
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
     
-    return pd.DataFrame(lead_snps)
+    required_cols = ['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt']
+    for col in required_cols:
+        if col not in df.columns:
+            raise ValueError(f"Required column '{col}' not found in {clumped_file}")
+    
+    df['Analysis'] = analysis_label
+    df['BP'] = df['BP'].astype(int)
+    df['P'] = df['P'].astype(float)
+    df['pos'] = df['pos'].astype(int)
+    
+    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
 
 
 def load_meta_results(meta_file, analysis_type):
@@ -87,43 +78,43 @@ def load_meta_results(meta_file, analysis_type):
         analysis_type: 'METAL' or 'MRMEGA'
         
     Returns:
-        DataFrame with SNP, P_value, BETA columns (and heterogeneity columns for MRMEGA)
+        DataFrame with rsid, P_value, BETA columns (and heterogeneity columns for MRMEGA)
     """
     if analysis_type == 'METAL':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName'])
-        df['SNP'] = df['MarkerName']
+        df['rsid'] = df['MarkerName']
         df['P_value'] = df['P-value']
         df['BETA'] = df['Effect']
-        return df[['SNP', 'P_value', 'BETA']]
+        return df[['rsid', 'P_value', 'BETA']]
     
     elif analysis_type == 'MRMEGA':
         df = pd.read_csv(meta_file, sep='\t')
         df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
-        df['SNP'] = df['MarkerName']
+        df['rsid'] = df['MarkerName']
         df['P_value'] = df['P-value_association']
         df['BETA'] = df['beta_0']
         df['P_ancestry_het'] = df['P-value_ancestry_het']
         df['P_residual_het'] = df['P-value_residual_het']
-        return df[['SNP', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het']]
+        return df[['rsid', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het']]
     
     return pd.DataFrame()
 
 
 def build_meta_index(meta_data_dict):
     """
-    Build hash index for fast SNP lookup in meta results.
+    Build hash index for fast rsid lookup in meta results.
     
     Args:
         meta_data_dict: Dict of analysis_name: meta_results_DataFrame
         
     Returns:
-        Dict of analysis_name: dict(SNP: row_dict)
+        Dict of analysis_name: dict(rsid: row_dict)
     """
     meta_index = {}
     
     for analysis_name, meta_df in meta_data_dict.items():
-        meta_index[analysis_name] = meta_df.set_index('SNP').to_dict('index')
+        meta_index[analysis_name] = meta_df.set_index('rsid').to_dict('index')
     
     return meta_index
 
@@ -228,28 +219,33 @@ def select_index_snp(locus_snps_df, meta_index):
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
-        meta_index: Dict of analysis_name: dict(SNP: stats_dict)
+        meta_index: Dict of analysis_name: dict(rsid: stats_dict)
         
     Returns:
         Series representing the index SNP
     """
-    cross_snps = locus_snps_df[locus_snps_df['Analysis'] == 'CROSS']
+    cross_snps = locus_snps_df[locus_snps_df['Analysis'].str.contains('CROSS')]
     
     if len(cross_snps) > 0:
-        if 'CROSS' in meta_index:
-            min_p = float('inf')
-            best_snp = None
-            
-            for _, snp_row in cross_snps.iterrows():
-                snp_name = snp_row['SNP']
-                if snp_name in meta_index['CROSS']:
-                    p_val = meta_index['CROSS'][snp_name]['P_value']
-                    if p_val < min_p:
-                        min_p = p_val
-                        best_snp = snp_row
-            
-            if best_snp is not None:
-                return best_snp
+        cross_analyses = ['METAL_CROSS', 'MRMEGA_CROSS']
+        
+        min_p = float('inf')
+        best_snp = None
+        
+        for analysis in cross_analyses:
+            if analysis in meta_index:
+                analysis_cross_snps = cross_snps[cross_snps['Analysis'] == analysis]
+                
+                for _, snp_row in analysis_cross_snps.iterrows():
+                    rsid = snp_row['rsid']
+                    if rsid in meta_index[analysis]:
+                        p_val = meta_index[analysis][rsid]['P_value']
+                        if p_val < min_p:
+                            min_p = p_val
+                            best_snp = snp_row
+        
+        if best_snp is not None:
+            return best_snp
         
         index_snp = cross_snps.loc[cross_snps['P'].idxmin()]
     else:
@@ -258,10 +254,10 @@ def select_index_snp(locus_snps_df, meta_index):
         
         for _, snp_row in locus_snps_df.iterrows():
             analysis = snp_row['Analysis']
-            snp_name = snp_row['SNP']
+            rsid = snp_row['rsid']
             
-            if analysis in meta_index and snp_name in meta_index[analysis]:
-                p_val = meta_index[analysis][snp_name]['P_value']
+            if analysis in meta_index and rsid in meta_index[analysis]:
+                p_val = meta_index[analysis][rsid]['P_value']
                 if p_val < min_p_value:
                     min_p_value = p_val
                     best_snp = snp_row
@@ -280,11 +276,11 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_index_analysis)
     
     Args:
         locus_snps_df: DataFrame containing all SNPs in a locus
-        analysis_name: Name of the analysis (EUR, CROSS, MRMEGA)
-        meta_index_analysis: Dict of SNP: stats_dict for this analysis
+        analysis_name: Name of the analysis (METAL_CROSS, MRMEGA_CROSS, etc.)
+        meta_index_analysis: Dict of rsid: stats_dict for this analysis
         
     Returns:
-        Tuple of (SNP_string, P_string) where multiple values are separated by semicolons
+        Tuple of (rsid_string, P_string) where multiple values are separated by semicolons
     """
     analysis_snps = locus_snps_df[locus_snps_df['Analysis'] == analysis_name]
     
@@ -294,15 +290,173 @@ def get_lead_snps_by_analysis(locus_snps_df, analysis_name, meta_index_analysis)
     snp_p_pairs = []
     
     for _, snp_row in analysis_snps.iterrows():
-        snp_name = snp_row['SNP']
+        rsid = snp_row['rsid']
         
-        if snp_name in meta_index_analysis:
-            p_value = meta_index_analysis[snp_name]['P_value']
-            snp_p_pairs.append((snp_name, p_value))
+        if rsid in meta_index_analysis:
+            p_value = meta_index_analysis[rsid]['P_value']
+            snp_p_pairs.append((rsid, p_value))
         else:
-            snp_p_pairs.append((snp_name, snp_row['P']))
+            snp_p_pairs.append((rsid, snp_row['P']))
     
     snp_p_pairs_sorted = sorted(snp_p_pairs, key=lambda x: x[1])
     
-    snp_list = [pair[0] for pair in snp_p_pairs_sorted]
+    rsid_list = [pair[0] for pair in snp_p_pairs_sorted]
     p_list = [pair[1] for pair in snp_p_pairs_sorted]
+    
+    rsid_str = ';'.join(rsid_list)
+    p_str = ';'.join([f"{p:.2e}" for p in p_list])
+    
+    return rsid_str, p_str
+
+
+def annotate_locus_with_meta_stats(locus_snps_df, meta_index):
+    """
+    Annotate a locus with comprehensive meta-analysis statistics.
+    
+    Args:
+        locus_snps_df: DataFrame containing all SNPs in a locus
+        meta_index: Dict of analysis_name: dict(rsid: stats_dict)
+        
+    Returns:
+        Dict containing locus-level summary statistics
+    """
+    index_snp = select_index_snp(locus_snps_df, meta_index)
+    
+    locus_info = {
+        'Locus_ID': index_snp['Locus_ID'],
+        'CHR': index_snp['CHR'],
+        'Locus_Start': int(index_snp['Locus_Start']),
+        'Locus_End': int(index_snp['Locus_End']),
+        'Index_SNP_rsid': index_snp['rsid'],
+        'Index_SNP_BIM_ID': index_snp['SNP'],
+        'Index_SNP_BP': int(index_snp['BP']),
+        'Index_SNP_Analysis': index_snp['Analysis'],
+        'Index_SNP_P': float(index_snp['P']),
+    }
+    
+    for analysis_name in meta_index.keys():
+        rsid_str, p_str = get_lead_snps_by_analysis(
+            locus_snps_df, analysis_name, meta_index[analysis_name]
+        )
+        
+        locus_info[f'{analysis_name}_Lead_SNPs'] = rsid_str
+        locus_info[f'{analysis_name}_Lead_P'] = p_str
+        
+        index_rsid = index_snp['rsid']
+        if index_rsid in meta_index[analysis_name]:
+            stats = meta_index[analysis_name][index_rsid]
+            locus_info[f'{analysis_name}_Index_BETA'] = stats.get('BETA', 'NA')
+            locus_info[f'{analysis_name}_Index_P'] = stats.get('P_value', 'NA')
+            
+            if 'P_ancestry_het' in stats:
+                locus_info[f'{analysis_name}_Index_P_ancestry_het'] = stats['P_ancestry_het']
+            if 'P_residual_het' in stats:
+                locus_info[f'{analysis_name}_Index_P_residual_het'] = stats['P_residual_het']
+        else:
+            locus_info[f'{analysis_name}_Index_BETA'] = 'NA'
+            locus_info[f'{analysis_name}_Index_P'] = 'NA'
+    
+    return locus_info
+
+
+def main():
+    """
+    Main workflow for merging independent loci across meta-analyses.
+    
+    Pipeline:
+    1. Load clumped results from run_trans_ancestry_clumping.py outputs
+    2. Load original meta-analysis results for annotation
+    3. Initialize genomic windows for each lead SNP
+    4. Perform greedy merging to define independent loci
+    5. Annotate each locus with comprehensive statistics
+    6. Export final locus table
+    """
+    output_dir = Path("result/clumping")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    logger = setup_logging(output_dir)
+    logger.info("=" * 70)
+    logger.info("Independent loci merging pipeline started")
+    logger.info("=" * 70)
+    
+    clumped_files = {
+        'METAL_CROSS': output_dir / "METAL_CROSS_clumped_annotated.txt",
+        'MRMEGA_CROSS': output_dir / "MRMEGA_CROSS_clumped_annotated.txt",
+    }
+    
+    meta_files = {
+        'METAL_CROSS': Path("result/metal/CROSS_ANCESTRY_MDD_metal.tbl"),
+        'MRMEGA_CROSS': Path("result/mrmega/mrmega_cleaned.result"),
+    }
+    
+    logger.info("Loading clumped results from run_trans_ancestry_clumping.py outputs")
+    all_lead_snps = []
+    
+    for analysis_label, clumped_file in clumped_files.items():
+        logger.info(f"Processing {analysis_label}: {clumped_file}")
+        
+        if not clumped_file.exists():
+            logger.warning(f"{analysis_label} clumped file not found: {clumped_file}")
+            continue
+        
+        df = parse_clumped_annotated(clumped_file, analysis_label)
+        logger.info(f"{analysis_label}: loaded {len(df)} lead SNPs")
+        
+        if len(df) > 0:
+            all_lead_snps.append(df)
+    
+    if not all_lead_snps:
+        logger.error("No clumped results loaded. Exiting.")
+        return
+    
+    combined_snps = pd.concat(all_lead_snps, ignore_index=True)
+    logger.info(f"Total lead SNPs across all analyses: {len(combined_snps)}")
+    
+    logger.info("Loading original meta-analysis results for annotation")
+    meta_data = {}
+    
+    for analysis_label, meta_file in meta_files.items():
+        if not meta_file.exists():
+            logger.warning(f"{analysis_label} meta file not found: {meta_file}")
+            continue
+        
+        analysis_type = 'METAL' if 'METAL' in analysis_label else 'MRMEGA'
+        meta_df = load_meta_results(meta_file, analysis_type)
+        logger.info(f"{analysis_label}: loaded {len(meta_df)} meta results")
+        meta_data[analysis_label] = meta_df
+    
+    logger.info("Building meta-analysis index for fast lookup")
+    meta_index = build_meta_index(meta_data)
+    
+    logger.info("Initializing genomic windows (250kb each side)")
+    windowed_snps = initialize_windows(combined_snps, window_size=250000)
+    logger.info(f"Windows initialized for {len(windowed_snps)} SNPs")
+    
+    logger.info("Performing greedy merging to define independent loci")
+    merged_snps = greedy_merge_loci(windowed_snps, logger)
+    
+    n_loci = merged_snps['Locus_ID'].nunique()
+    logger.info(f"Independent loci identified: {n_loci}")
+    
+    logger.info("Annotating each locus with meta-analysis statistics")
+    locus_annotations = []
+    
+    for locus_id in merged_snps['Locus_ID'].unique():
+        locus_snps = merged_snps[merged_snps['Locus_ID'] == locus_id]
+        locus_info = annotate_locus_with_meta_stats(locus_snps, meta_index)
+        locus_annotations.append(locus_info)
+    
+    locus_table = pd.DataFrame(locus_annotations)
+    logger.info(f"Locus table constructed: {len(locus_table)} loci")
+    
+    output_file = output_dir / "independent_loci_merged.txt"
+    locus_table.to_csv(output_file, sep='\t', index=False)
+    logger.info(f"Final locus table saved: {output_file}")
+    
+    logger.info("=" * 70)
+    logger.info(f"Pipeline completed: {n_loci} independent loci identified")
+    logger.info("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
