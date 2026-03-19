@@ -2,10 +2,11 @@ import pandas as pd
 import logging
 from pathlib import Path
 from datetime import datetime
-import subprocess
-import tempfile
-from multiprocessing import Pool, Manager
+from multiprocessing import Pool
 from functools import partial
+
+
+N_CORES = 56
 
 
 def setup_logging(output_dir):
@@ -153,6 +154,7 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
 def load_meta_results(meta_file, analysis_type):
     """
     Load META analysis results to extract effect size, p-values, and other statistics.
+    Uses chunked reading for large files to optimize memory usage.
     
     Args:
         meta_file: Path to META result file
@@ -161,23 +163,35 @@ def load_meta_results(meta_file, analysis_type):
     Returns:
         DataFrame with rsid, P_value, BETA columns (and heterogeneity columns for MRMEGA)
     """
+    chunksize = 100000
+    
     if analysis_type == 'METAL':
-        df = pd.read_csv(meta_file, sep='\t', low_memory=False)
-        df = df.dropna(subset=['MarkerName'])
-        df['rsid'] = df['MarkerName']
-        df['P_value'] = df['P-value']
-        df['BETA'] = df['Effect']
-        return df[['rsid', 'P_value', 'BETA']]
+        chunks = []
+        for chunk in pd.read_csv(meta_file, sep='\t', chunksize=chunksize, low_memory=False):
+            chunk = chunk.dropna(subset=['MarkerName'])
+            chunk['rsid'] = chunk['MarkerName']
+            chunk['P_value'] = chunk['P-value']
+            chunk['BETA'] = chunk['Effect']
+            chunks.append(chunk[['rsid', 'P_value', 'BETA']])
+        
+        if chunks:
+            return pd.concat(chunks, ignore_index=True)
+        return pd.DataFrame(columns=['rsid', 'P_value', 'BETA'])
     
     elif analysis_type == 'MRMEGA':
-        df = pd.read_csv(meta_file, sep='\t', low_memory=False)
-        df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
-        df['rsid'] = df['MarkerName']
-        df['P_value'] = df['P-value_association']
-        df['BETA'] = df['beta_0']
-        df['P_ancestry_het'] = df['P-value_ancestry_het']
-        df['P_residual_het'] = df['P-value_residual_het']
-        return df[['rsid', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het']]
+        chunks = []
+        for chunk in pd.read_csv(meta_file, sep='\t', chunksize=chunksize, low_memory=False):
+            chunk = chunk.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
+            chunk['rsid'] = chunk['MarkerName']
+            chunk['P_value'] = chunk['P-value_association']
+            chunk['BETA'] = chunk['beta_0']
+            chunk['P_ancestry_het'] = chunk['P-value_ancestry_het']
+            chunk['P_residual_het'] = chunk['P-value_residual_het']
+            chunks.append(chunk[['rsid', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het']])
+        
+        if chunks:
+            return pd.concat(chunks, ignore_index=True)
+        return pd.DataFrame(columns=['rsid', 'P_value', 'BETA', 'P_ancestry_het', 'P_residual_het'])
     
     return pd.DataFrame()
 
@@ -185,6 +199,7 @@ def load_meta_results(meta_file, analysis_type):
 def build_meta_coord_dict(meta_file, logger):
     """
     Build coordinate mapping from METAL meta file for rsID-based clumped files.
+    Uses chunked reading for memory efficiency.
     
     Args:
         meta_file: Path to METAL result file
@@ -193,38 +208,34 @@ def build_meta_coord_dict(meta_file, logger):
     Returns:
         Dict mapping rsid to (chr, pos)
     """
-    try:
-        df = pd.read_csv(meta_file, sep='\t', dtype=str, low_memory=False)
-    except pd.errors.ParserError as e:
-        logger.error(f"Failed to parse meta file with default parser: {e}")
-        logger.info("Attempting to read with Python engine...")
-        try:
-            df = pd.read_csv(meta_file, sep='\t', dtype=str, engine='python')
-        except Exception as e2:
-            logger.error(f"Failed to parse with Python engine: {e2}")
-            return {}
-    
-    df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
-    
     coord_dict = {}
     n_parsed = 0
     n_failed = 0
+    chunksize = 100000
     
-    for _, row in df.iterrows():
-        rsid = str(row['MarkerName']).strip()
-        chr_val = str(row['Chromosome']).strip()
-        try:
-            chr_val = str(int(float(chr_val)))
-        except (ValueError, TypeError):
-            pass
-        
-        try:
-            pos_val = int(float(row['Position']))
-            coord_dict[rsid] = (chr_val, pos_val)
-            n_parsed += 1
-        except (ValueError, TypeError):
-            n_failed += 1
-            continue
+    try:
+        for chunk in pd.read_csv(meta_file, sep='\t', dtype=str, chunksize=chunksize, low_memory=False):
+            chunk = chunk.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
+            
+            for _, row in chunk.iterrows():
+                rsid = str(row['MarkerName']).strip()
+                chr_val = str(row['Chromosome']).strip()
+                try:
+                    chr_val = str(int(float(chr_val)))
+                except (ValueError, TypeError):
+                    pass
+                
+                try:
+                    pos_val = int(float(row['Position']))
+                    coord_dict[rsid] = (chr_val, pos_val)
+                    n_parsed += 1
+                except (ValueError, TypeError):
+                    n_failed += 1
+                    continue
+    
+    except pd.errors.ParserError as e:
+        logger.error(f"Failed to parse meta file: {e}")
+        return {}
     
     logger.info(f"Coordinate mapping: {n_parsed} successfully parsed, {n_failed} failed")
     
@@ -489,16 +500,31 @@ def annotate_locus_with_meta_stats(locus_snps_df, meta_index):
     return locus_info
 
 
+def annotate_locus_worker(args):
+    """
+    Worker function for parallel locus annotation.
+    
+    Args:
+        args: Tuple of (locus_id, merged_snps_subset, meta_index)
+        
+    Returns:
+        Dict containing locus annotation
+    """
+    locus_id, locus_snps_df, meta_index = args
+    return annotate_locus_with_meta_stats(locus_snps_df, meta_index)
+
+
 def main():
     """
     Main workflow for merging independent loci across meta-analyses.
+    Optimized for 64-core 128GB RAM server with parallel processing and chunked I/O.
     
     Pipeline:
     1. Load clumped results from multiple formats (annotated and original PLINK)
-    2. Load original meta-analysis results for annotation
+    2. Load original meta-analysis results for annotation (chunked reading)
     3. Initialize genomic windows for each lead SNP
     4. Perform greedy merging to define independent loci
-    5. Annotate each locus with comprehensive statistics
+    5. Annotate each locus with comprehensive statistics (parallel processing)
     6. Export final locus table
     """
     output_dir = Path("result/clumping")
@@ -507,6 +533,8 @@ def main():
     logger = setup_logging(output_dir)
     logger.info("=" * 70)
     logger.info("Independent loci merging pipeline started")
+    logger.info(f"Server resources: 64 cores, 128GB RAM")
+    logger.info(f"Using {N_CORES} cores for parallel processing")
     logger.info("=" * 70)
     
     clumped_configs = [
@@ -556,7 +584,7 @@ def main():
                 logger.error(f"{analysis_label} requires meta file for coordinate mapping: {meta_file}")
                 continue
             
-            logger.info(f"Building coordinate mapping from {meta_file}")
+            logger.info(f"Building coordinate mapping from {meta_file} (chunked reading)")
             meta_coord_dict = build_meta_coord_dict(meta_file, logger)
             logger.info(f"Coordinate mapping built: {len(meta_coord_dict)} rsIDs")
             
@@ -577,7 +605,7 @@ def main():
     combined_snps = pd.concat(all_lead_snps, ignore_index=True)
     logger.info(f"Total lead SNPs across all analyses: {len(combined_snps)}")
     
-    logger.info("Loading original meta-analysis results for annotation")
+    logger.info("Loading original meta-analysis results for annotation (chunked reading)")
     meta_data = {}
     
     for analysis_label, meta_file in meta_files.items():
@@ -586,6 +614,7 @@ def main():
             continue
         
         analysis_type = 'METAL' if 'METAL' in analysis_label else 'MRMEGA'
+        logger.info(f"Loading {analysis_label} meta results in chunks...")
         meta_df = load_meta_results(meta_file, analysis_type)
         logger.info(f"{analysis_label}: loaded {len(meta_df)} meta results")
         meta_data[analysis_label] = meta_df
@@ -603,13 +632,19 @@ def main():
     n_loci = merged_snps['Locus_ID'].nunique()
     logger.info(f"Independent loci identified: {n_loci}")
     
-    logger.info("Annotating each locus with meta-analysis statistics")
-    locus_annotations = []
+    logger.info(f"Annotating {n_loci} loci with meta-analysis statistics in parallel")
     
-    for locus_id in merged_snps['Locus_ID'].unique():
+    # Prepare data for parallel processing
+    locus_ids = merged_snps['Locus_ID'].unique()
+    worker_args = []
+    
+    for locus_id in locus_ids:
         locus_snps = merged_snps[merged_snps['Locus_ID'] == locus_id]
-        locus_info = annotate_locus_with_meta_stats(locus_snps, meta_index)
-        locus_annotations.append(locus_info)
+        worker_args.append((locus_id, locus_snps, meta_index))
+    
+    # Parallel annotation
+    with Pool(processes=N_CORES) as pool:
+        locus_annotations = pool.map(annotate_locus_worker, worker_args)
     
     locus_table = pd.DataFrame(locus_annotations)
     logger.info(f"Locus table constructed: {len(locus_table)} loci")

@@ -17,6 +17,8 @@ Workflow per analysis:
        - CHR:POS:REF:ALT BIM ID
        - split columns CHR, POS, REF, ALT
   7. Save final annotated results to project results directory.
+
+Optimized for 64-core 128GB RAM server with parallel processing.
 """
 
 import subprocess
@@ -25,6 +27,7 @@ import tempfile
 import sys
 from pathlib import Path
 from datetime import datetime
+from multiprocessing import Pool, cpu_count
 
 import pandas as pd
 
@@ -41,6 +44,8 @@ CLUMP_P1 = "5e-8"
 CLUMP_P2 = "0.05"
 CLUMP_R2 = "0.1"
 CLUMP_KB = "500"
+
+N_CORES = 56
 
 # Meta-analysis result files and their column mappings.
 ANALYSES = [
@@ -408,23 +413,90 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
+# Parallel worker function
+# ---------------------------------------------------------------------------
+
+def process_single_analysis(args):
+    """
+    Worker function for parallel processing of a single meta-analysis.
+    
+    Args:
+        args: Tuple of (analysis_config, bim_index, tmp_path, output_dir, logger_name)
+        
+    Returns:
+        Tuple of (label, success, output_file)
+    """
+    analysis, bim_index, tmp_path, output_dir_str, log_file = args
+    
+    # Recreate logger for this subprocess
+    logger = logging.getLogger(f"worker_{analysis['label']}")
+    logger.setLevel(logging.DEBUG)
+    
+    if not logger.hasHandlers():
+        fh = logging.FileHandler(log_file, mode='a', encoding='utf-8')
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter(
+            '[%(asctime)s] - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        ))
+        logger.addHandler(fh)
+    
+    label = analysis["label"]
+    output_dir = Path(output_dir_str)
+    
+    logger.info("-" * 70)
+    logger.info(f"Processing analysis: {label}")
+    logger.info("-" * 70)
+    
+    # Step 1: Load meta results and reformat to BIM ID space.
+    tmp_file, id_map = load_and_reformat(
+        analysis, bim_index, tmp_path, logger
+    )
+    if tmp_file is None or id_map is None:
+        logger.error(f"[{label}] Skipping due to reformatting failure")
+        return (label, False, None)
+    
+    # Step 2: Run PLINK clumping.
+    output_prefix = tmp_path / f"{label}_clump"
+    success = run_plink_clumping(tmp_file, output_prefix, label, logger)
+    if not success:
+        logger.error(f"[{label}] Skipping due to PLINK failure")
+        return (label, False, None)
+    
+    # Step 3: Parse .clumped output and annotate with rsID + coordinates.
+    annotated = parse_and_annotate(output_prefix, id_map, label, logger)
+    if annotated.empty:
+        logger.warning(f"[{label}] No results to save")
+        return (label, False, None)
+    
+    # Step 4: Save final annotated results.
+    output_file = output_dir / f"{label}_clumped_annotated.txt"
+    annotated.to_csv(output_file, sep='\t', index=False)
+    logger.info(
+        f"[{label}] Final annotated results saved: "
+        f"{output_file} ({len(annotated)} loci)"
+    )
+    
+    return (label, True, str(output_file))
+
+
+# ---------------------------------------------------------------------------
 # Main workflow
 # ---------------------------------------------------------------------------
 
 def main():
     """
-    Main workflow orchestrator:
+    Main workflow orchestrator with parallel processing:
       1. Setup logging.
       2. Build BIM index once for all analyses.
-      3. Loop through each meta-analysis configuration:
-         - Load and reformat to BIM ID format.
-         - Run PLINK clumping.
-         - Parse and annotate results.
-         - Save final output.
+      3. Dispatch multiple meta-analysis tasks in parallel using multiprocessing.
+      4. Collect and report results.
     """
     logger = setup_logging(OUTPUT_DIR)
     logger.info("=" * 70)
     logger.info("Trans-ancestry LD clumping pipeline started")
+    logger.info(f"Server resources: 64 cores, 128GB RAM")
+    logger.info(f"Using {N_CORES} cores for parallel processing")
     logger.info("=" * 70)
 
     # Build BIM index once (shared across all analyses).
@@ -437,45 +509,41 @@ def main():
     with tempfile.TemporaryDirectory(prefix="plink_clump_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         logger.info(f"Temporary directory created: {tmp_path}")
-
-        for analysis in ANALYSES:
-            label = analysis["label"]
-            logger.info("-" * 70)
-            logger.info(f"Processing analysis: {label}")
-            logger.info("-" * 70)
-
-            # Step 1: Load meta results and reformat to BIM ID space.
-            tmp_file, id_map = load_and_reformat(
-                analysis, bim_index, tmp_path, logger
-            )
-            if tmp_file is None or id_map is None:
-                logger.error(f"[{label}] Skipping due to reformatting failure")
-                continue
-
-            # Step 2: Run PLINK clumping.
-            output_prefix = tmp_path / f"{label}_clump"
-            success = run_plink_clumping(tmp_file, output_prefix, label, logger)
-            if not success:
-                logger.error(f"[{label}] Skipping due to PLINK failure")
-                continue
-
-            # Step 3: Parse .clumped output and annotate with rsID + coordinates.
-            annotated = parse_and_annotate(output_prefix, id_map, label, logger)
-            if annotated.empty:
-                logger.warning(f"[{label}] No results to save")
-                continue
-
-            # Step 4: Save final annotated results.
-            output_file = OUTPUT_DIR / f"{label}_clumped_annotated.txt"
-            annotated.to_csv(output_file, sep='\t', index=False)
-            logger.info(
-                f"[{label}] Final annotated results saved: "
-                f"{output_file} ({len(annotated)} loci)"
-            )
-
-    logger.info("=" * 70)
-    logger.info("Trans-ancestry LD clumping pipeline completed")
-    logger.info("=" * 70)
+        
+        log_file = list(OUTPUT_DIR.glob("clumping_*.log"))[0]
+        
+        # Prepare arguments for parallel workers
+        worker_args = [
+            (analysis, bim_index, tmp_path, str(OUTPUT_DIR), str(log_file))
+            for analysis in ANALYSES
+        ]
+        
+        # Execute analyses in parallel
+        n_jobs = min(len(ANALYSES), N_CORES)
+        logger.info(f"Launching {len(ANALYSES)} analyses in parallel across {n_jobs} cores")
+        
+        with Pool(processes=n_jobs) as pool:
+            results = pool.map(process_single_analysis, worker_args)
+        
+        # Report results
+        logger.info("=" * 70)
+        logger.info("Parallel processing completed. Summary:")
+        logger.info("=" * 70)
+        
+        success_count = 0
+        for label, success, output_file in results:
+            if success:
+                logger.info(f"[{label}] SUCCESS: {output_file}")
+                success_count += 1
+            else:
+                logger.error(f"[{label}] FAILED")
+        
+        logger.info("=" * 70)
+        logger.info(
+            f"Trans-ancestry LD clumping pipeline completed: "
+            f"{success_count}/{len(ANALYSES)} analyses successful"
+        )
+        logger.info("=" * 70)
 
 
 if __name__ == "__main__":
