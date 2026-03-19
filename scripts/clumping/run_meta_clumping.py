@@ -288,7 +288,7 @@ def main():
     tasks = [
         {
             'name':       'METAL_EUR',
-            'input_file': project_root / 'result/metal/EUR_MDD_meta_1.tbl',
+            'input_file': project_root / 'result/metal/EUR_MDD_metal.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
             'chr_field':  'Chromosome',
@@ -302,7 +302,7 @@ def main():
         {
             'name':       'METAL_EAS',
             # Filename: EAS_MDD_meta1.tbl (no underscore before 1).
-            'input_file': project_root / 'result/metal/EAS_MDD_meta1.tbl',
+            'input_file': project_root / 'result/metal/EAS_MDD_metal.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
             'chr_field':  'Chromosome',
@@ -315,7 +315,7 @@ def main():
         },
         {
             'name':       'METAL_CROSS',
-            'input_file': project_root / 'result/metal/CROSS_ANCESTRY_MDD_meta_1.tbl',
+            'input_file': project_root / 'result/metal/CROSS_ANCESTRY_MDD_metal.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
             'chr_field':  'Chromosome',
