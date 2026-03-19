@@ -78,8 +78,57 @@ def build_bim_index(bfile, logger):
     return bim_index
 
 
+def build_mrmega_coord_index(mrmega_file, logger):
+    """
+    Build a rsID -> (CHR, POS, EA, NEA) coordinate index from MR-MEGA results.
+
+    METAL CROSS output encodes CHR as a genome-wide index and POS as a cumulative
+    offset, rendering these columns unusable for BIM matching. MR-MEGA results carry
+    standard per-chromosome coordinates and are used here as the authoritative
+    coordinate source for CROSS rsID resolution.
+
+    Args:
+        mrmega_file: Path to the cleaned MR-MEGA result file.
+        logger:      Logger instance.
+
+    Returns:
+        Dict keyed by rsID (str) -> dict with keys CHR, POS, EA, NEA.
+        Returns an empty dict on failure.
+    """
+    logger.info(f"Building MR-MEGA coordinate index from: {mrmega_file}")
+
+    try:
+        df = pd.read_csv(
+            mrmega_file, sep='\t',
+            usecols=['MarkerName', 'Chromosome', 'Position', 'EA', 'NEA'],
+            dtype={'Chromosome': str}
+        )
+    except Exception as e:
+        logger.error(f"Failed to read MR-MEGA file for coordinate index: {e}")
+        return {}
+
+    df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
+    coord_index = {}
+
+    for row in df.itertuples(index=False):
+        try:
+            pos_val = int(row.Position)
+        except (ValueError, TypeError):
+            continue
+        coord_index[row.MarkerName] = {
+            'CHR': str(row.Chromosome).strip(),
+            'POS': pos_val,
+            'EA':  str(row.EA).upper().strip(),
+            'NEA': str(row.NEA).upper().strip(),
+        }
+
+    logger.info(f"MR-MEGA coordinate index built: {len(coord_index)} entries")
+    return coord_index
+
+
 def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
-                     a1_field, a2_field, bim_index, tmp_dir, logger):
+                     a1_field, a2_field, bim_index, tmp_dir, logger,
+                     coord_index=None):
     """
     Rewrite association file SNP IDs to match BIM CHR:POS:A1:A2 format.
 
@@ -88,23 +137,26 @@ def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
     association file uses rsIDs but the BIM uses CHR:POS:A1:A2 notation,
     no SNPs are matched and clumping silently produces no results.
 
-    This function constructs candidate BIM-format IDs from the position and
-    allele columns in the association file, performs a lookup against the
-    pre-built BIM index (covering both allele orderings), and writes a
-    reformatted temporary file with updated SNP IDs for only those rows that
-    match the BIM.
+    For METAL CROSS files, the CHR and POS columns contain METAL-internal
+    genome-wide indices and cumulative offsets respectively, and are not
+    usable for BIM matching. When coord_index is provided, per-chromosome
+    coordinates are resolved via rsID lookup in that index (built from
+    MR-MEGA results) instead of reading CHR/POS from the input file.
 
     Args:
         input_file:  Path to the original association results file.
         snp_field:   Column name for the SNP identifier in input_file.
         p_field:     Column name for the P-value in input_file.
-        chr_field:   Column name for chromosome in input_file.
-        pos_field:   Column name for base-pair position in input_file.
+        chr_field:   Column name for chromosome in input_file (unused if coord_index given).
+        pos_field:   Column name for base-pair position in input_file (unused if coord_index given).
         a1_field:    Column name for effect/first allele in input_file.
         a2_field:    Column name for non-effect/second allele in input_file.
         bim_index:   Dict from build_bim_index mapping (CHR,POS,A1,A2) -> bim_id.
         tmp_dir:     Directory in which to write the temporary reformatted file.
         logger:      Logger instance.
+        coord_index: Optional dict from build_mrmega_coord_index, keyed by rsID.
+                     When provided, CHR/POS/alleles are resolved from this index
+                     rather than from the input file columns.
 
     Returns:
         Path to the temporary reformatted file, or None on failure.
@@ -114,28 +166,54 @@ def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
     logger.info(f"Reformatting SNP IDs for PLINK compatibility: {input_file}")
 
     try:
-        df = pd.read_csv(input_file, sep='\t', dtype={chr_field: str})
+        df = pd.read_csv(input_file, sep='\t', dtype=str)
     except Exception as e:
         logger.error(f"Failed to read input file {input_file}: {e}")
         return None
 
+    # Restore numeric p-value column for downstream PLINK parsing.
+    try:
+        df[p_field] = pd.to_numeric(df[p_field], errors='coerce')
+    except Exception:
+        pass
+
     n_raw = len(df)
     logger.info(f"Loaded {n_raw} rows from {input_file.name}")
+
+    use_coord_index = coord_index is not None and len(coord_index) > 0
+    if use_coord_index:
+        logger.info(
+            "Using MR-MEGA coordinate index for CHR/POS resolution "
+            "(METAL CROSS CHR/POS columns are not standard per-chromosome coordinates)."
+        )
 
     matched_ids = []
     matched_mask = []
 
     for row in df.itertuples(index=False):
-        chr_val = str(getattr(row, chr_field)).strip()
-        try:
-            pos_val = int(getattr(row, pos_field))
-        except (ValueError, TypeError):
-            matched_mask.append(False)
-            matched_ids.append(None)
-            continue
+        snp_name = str(getattr(row, snp_field)).strip()
 
-        a1 = str(getattr(row, a1_field)).upper().strip()
-        a2 = str(getattr(row, a2_field)).upper().strip()
+        if use_coord_index:
+            # Resolve coordinates from MR-MEGA index via rsID.
+            coord = coord_index.get(snp_name)
+            if coord is None:
+                matched_mask.append(False)
+                matched_ids.append(None)
+                continue
+            chr_val = coord['CHR']
+            pos_val = coord['POS']
+            a1 = coord['EA']
+            a2 = coord['NEA']
+        else:
+            chr_val = str(getattr(row, chr_field)).strip()
+            try:
+                pos_val = int(getattr(row, pos_field))
+            except (ValueError, TypeError):
+                matched_mask.append(False)
+                matched_ids.append(None)
+                continue
+            a1 = str(getattr(row, a1_field)).upper().strip()
+            a2 = str(getattr(row, a2_field)).upper().strip()
 
         bim_id = bim_index.get((chr_val, pos_val, a1, a2))
 
@@ -237,14 +315,18 @@ def main():
         CHR:POS:A1:A2 SNP IDs in its BIM (not rsIDs), the association files are
         pre-processed to reformat MarkerName values to match BIM notation before
         PLINK is invoked.
+      - METAL CROSS CHR/POS columns are METAL-internal offsets and cannot be used
+        for BIM matching. Coordinates for CROSS SNPs are resolved via MR-MEGA results,
+        which carry standard per-chromosome hg38 positions.
     """
-    project_root   = Path(__file__).resolve().parent.parent.parent
-    plink_bin      = project_root / 'software/plink_projects/plink'
-    ref_eur_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
-    ref_eas_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
-    ref_full_panel = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
-    mixed_keep     = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
-    output_dir     = project_root / 'result/clumping'
+    project_root    = Path(__file__).resolve().parent.parent.parent
+    plink_bin       = project_root / 'software/plink_projects/plink'
+    ref_eur_panel   = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
+    ref_eas_panel   = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
+    ref_full_panel  = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
+    mixed_keep      = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
+    mrmega_result   = project_root / 'result/mrmega/mrmega_cleaned.result'
+    output_dir      = project_root / 'result/clumping'
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger = setup_logging(output_dir)
@@ -256,6 +338,7 @@ def main():
     logger.info(f"EAS reference panel: {ref_eas_panel}")
     logger.info(f"Full 1KG hg38 panel: {ref_full_panel}")
     logger.info(f"Mixed-ancestry keep: {mixed_keep}")
+    logger.info(f"MR-MEGA result file: {mrmega_result}")
     logger.info(f"Output directory   : {output_dir}")
 
     # Validate critical paths.
@@ -267,138 +350,26 @@ def main():
         logger.error(f"Mixed-ancestry keep file not found: {mixed_keep}")
         raise FileNotFoundError(f"Mixed-ancestry keep file not found: {mixed_keep}")
 
+    if not mrmega_result.exists():
+        logger.error(f"MR-MEGA result file not found: {mrmega_result}")
+        raise FileNotFoundError(f"MR-MEGA result file not found: {mrmega_result}")
+
     # Build BIM index for the mixed-ancestry panel (CHR:POS:A1:A2 format).
-    # This index is shared by both CROSS and MR-MEGA tasks.
+    # Shared by both CROSS and MR-MEGA tasks.
     bim_index_mixed = build_bim_index(ref_full_panel, logger)
     if not bim_index_mixed:
         logger.error("Failed to build BIM index for mixed-ancestry panel. Aborting.")
         raise RuntimeError("BIM index construction failed.")
 
+    # Build coordinate index from MR-MEGA results.
+    # Used to resolve correct hg38 CHR/POS for METAL CROSS SNPs.
+    mrmega_coord_index = build_mrmega_coord_index(mrmega_result, logger)
+    if not mrmega_coord_index:
+        logger.error("Failed to build MR-MEGA coordinate index. Aborting.")
+        raise RuntimeError("MR-MEGA coordinate index construction failed.")
+
     # Task definitions.
-    # Fields: name, input_file, snp_field, p_field, ref_panel, keep_file,
-    #         needs_reformat, chr_field, pos_field, a1_field, a2_field
     tasks = [
         {
             'name':           'METAL_EUR',
-            'input_file':     project_root / 'result/metal/EUR_MDD_meta_1.tbl',
-            'snp_field':      'MarkerName',
-            'p_field':        'P-value',
-            'ref_panel':      ref_eur_panel,
-            'keep_file':      None,
-            'needs_reformat': False,
-            'output_prefix':  output_dir / 'EUR_MDD_clumped',
-        },
-        {
-            'name':           'METAL_EAS',
-            'input_file':     project_root / 'result/metal/EAS_MDD_meta_1.tbl',
-            'snp_field':      'MarkerName',
-            'p_field':        'P-value',
-            'ref_panel':      ref_eas_panel,
-            'keep_file':      None,
-            'needs_reformat': False,
-            'output_prefix':  output_dir / 'EAS_MDD_clumped',
-        },
-        {
-            'name':           'METAL_CROSS',
-            'input_file':     project_root / 'result/metal/CROSS_ANCESTRY_MDD_meta_1.tbl',
-            'snp_field':      'MarkerName',
-            'p_field':        'P-value',
-            'ref_panel':      ref_full_panel,
-            'keep_file':      mixed_keep,
-            'needs_reformat': True,
-            'chr_field':      'CHR',
-            'pos_field':      'POS',
-            'a1_field':       'Allele1',
-            'a2_field':       'Allele2',
-            'output_prefix':  output_dir / 'CROSS_ANCESTRY_MDD_clumped',
-        },
-        {
-            'name':           'MR-MEGA',
-            'input_file':     project_root / 'result/mrmega/mrmega_cleaned.result',
-            'snp_field':      'MarkerName',
-            'p_field':        'P-value_association',
-            'ref_panel':      ref_full_panel,
-            'keep_file':      mixed_keep,
-            'needs_reformat': True,
-            'chr_field':      'Chromosome',
-            'pos_field':      'Position',
-            'a1_field':       'EA',
-            'a2_field':       'NEA',
-            'output_prefix':  output_dir / 'mrmega_clumped',
-        },
-    ]
-
-    succeeded = 0
-    failed    = 0
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        for task in tasks:
-            logger.info(f"Processing task: {task['name']}")
-            logger.info(f"Input file      : {task['input_file']}")
-            logger.info(f"Reference panel : {task['ref_panel']}")
-
-            if task.get('keep_file'):
-                logger.info(f"Keep file       : {task['keep_file']}")
-
-            if not task['input_file'].exists():
-                logger.error(f"Input file not found: {task['input_file']}. Skipping task.")
-                failed += 1
-                logger.info('-' * 80)
-                continue
-
-            clump_input = task['input_file']
-
-            # For panels with CHR:POS:A1:A2 BIM IDs, reformat SNP IDs before clumping.
-            if task.get('needs_reformat'):
-                clump_input = reformat_snp_ids(
-                    input_file=task['input_file'],
-                    snp_field=task['snp_field'],
-                    p_field=task['p_field'],
-                    chr_field=task['chr_field'],
-                    pos_field=task['pos_field'],
-                    a1_field=task['a1_field'],
-                    a2_field=task['a2_field'],
-                    bim_index=bim_index_mixed,
-                    tmp_dir=tmp_dir,
-                    logger=logger
-                )
-                if clump_input is None:
-                    logger.error(f"SNP ID reformatting failed for task {task['name']}. Skipping.")
-                    failed += 1
-                    logger.info('-' * 80)
-                    continue
-
-            success = run_plink_clumping(
-                plink_bin=plink_bin,
-                bfile=task['ref_panel'],
-                clump_file=clump_input,
-                snp_field=task['snp_field'],
-                p_field=task['p_field'],
-                output_prefix=task['output_prefix'],
-                logger=logger,
-                keep_file=task.get('keep_file')
-            )
-
-            if success:
-                clumped_file = Path(str(task['output_prefix']) + '.clumped')
-                if clumped_file.exists():
-                    logger.info(f"Clumped results saved to: {clumped_file}")
-                else:
-                    logger.warning(
-                        f"PLINK reported success but .clumped file not found: {clumped_file}. "
-                        f"Likely no SNPs passed the p1 threshold (5e-8) in this analysis."
-                    )
-                succeeded += 1
-                logger.info(f"Task {task['name']} completed")
-            else:
-                failed += 1
-                logger.error(f"Task {task['name']} failed")
-
-            logger.info('-' * 80)
-
-    logger.info("All clumping tasks completed")
-    logger.info(f"Summary: {succeeded} succeeded, {failed} failed out of {len(tasks)} total tasks")
-
-
-if __name__ == '__main__':
-    main()
+            'input_file':     project_root /
