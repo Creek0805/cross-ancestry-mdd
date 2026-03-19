@@ -220,10 +220,10 @@ def load_and_reformat(analysis: dict, bim_index: dict,
 
     # Normalise coordinates and alleles. Float strings are handled explicitly
     # here to prevent erroneous CHR:POS construction from values like '6.0'.
-    df['_chr'] = df[chr_field].apply(normalise_chr)
-    df['_pos'] = df[pos_field].apply(normalise_pos)
-    df['_a1']  = df[a1_field].str.strip().str.upper()
-    df['_a2']  = df[a2_field].str.strip().str.upper()
+    df['norm_chr'] = df[chr_field].apply(normalise_chr)
+    df['norm_pos'] = df[pos_field].apply(normalise_pos)
+    df['norm_a1']  = df[a1_field].str.strip().str.upper()
+    df['norm_a2']  = df[a2_field].str.strip().str.upper()
 
     # Match each row against BIM index via (CHR, POS, A1, A2).
     matched_bim_ids = []
@@ -231,19 +231,19 @@ def load_and_reformat(analysis: dict, bim_index: dict,
     n_unmatched = 0
 
     for row in df.itertuples(index=False):
-        key    = (row._chr, row._pos, row._a1, row._a2)
+        key    = (row.norm_chr, row.norm_pos, row.norm_a1, row.norm_a2)
         bim_id = bim_index.get(key, None)
         if bim_id is None:
             n_unmatched += 1
             logger.debug(
-                f"[{label}] No BIM match: chr={row._chr} pos={row._pos} "
-                f"a1={row._a1} a2={row._a2} rsid={getattr(row, snp_field)}"
+                f"[{label}] No BIM match: chr={row.norm_chr} pos={row.norm_pos} "
+                f"a1={row.norm_a1} a2={row.norm_a2} rsid={getattr(row, snp_field)}"
             )
         else:
             n_matched += 1
         matched_bim_ids.append(bim_id)
 
-    df['_bim_id'] = matched_bim_ids
+    df['bim_id_matched'] = matched_bim_ids
 
     logger.info(
         f"[{label}] BIM matching complete: "
@@ -251,7 +251,7 @@ def load_and_reformat(analysis: dict, bim_index: dict,
     )
 
     # Retain only matched rows for clumping.
-    df_matched = df[df['_bim_id'].notna()].copy()
+    df_matched = df[df['bim_id_matched'].notna()].copy()
     n_retained = len(df_matched)
     logger.info(
         f"[{label}] Rows retained for clumping: {n_retained} / {n_raw}"
@@ -274,9 +274,9 @@ def load_and_reformat(analysis: dict, bim_index: dict,
 
     id_map_rows = []
     for row in df_matched.itertuples(index=False):
-        bim_chr, bim_pos, bim_ref, bim_alt = parse_bim_id(row._bim_id)
+        bim_chr, bim_pos, bim_ref, bim_alt = parse_bim_id(row.bim_id_matched)
         id_map_rows.append({
-            'bim_id': row._bim_id,
+            'bim_id': row.bim_id_matched,
             'rsid'  : getattr(row, snp_field),
             'chr'   : bim_chr,
             'pos'   : bim_pos,
@@ -291,7 +291,7 @@ def load_and_reformat(analysis: dict, bim_index: dict,
     # Only SNP and P columns are required by --clump.
     tmp_file = tmp_dir / f"{label}_plink_input.assoc"
     plink_df = pd.DataFrame({
-        'SNP': df_matched['_bim_id'],
+        'SNP': df_matched['bim_id_matched'],
         'P'  : df_matched[p_field],
     })
     plink_df.to_csv(tmp_file, sep='\t', index=False)
