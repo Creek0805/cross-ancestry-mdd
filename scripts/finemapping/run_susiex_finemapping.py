@@ -223,6 +223,7 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
                      logger: logging.Logger) -> bool:
     """
     Harmonize EAS alleles to EUR reference using vectorized pandas operations.
+    Output only the 5 columns required by SuSiEx: SNP, A1, A2, BETA, SE.
     
     Harmonization rules:
     1. EUR A1 is the reference effect allele
@@ -271,15 +272,17 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
     
     n_flipped = match_flipped[match_any].sum()
     
-    eas_harmonized_df = merged_valid[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']].copy()
+    eas_harmonized_df = merged_valid[['SNP', 'A1', 'A2', 'BETA', 'SE']].copy()
     
     final_common_snps = set(eas_harmonized_df['SNP'])
     eur_final = eur_df[eur_df['SNP'].isin(final_common_snps)].copy()
     
     eur_final = eur_final.sort_values('Position')
-    eas_harmonized_df = eas_harmonized_df.sort_values('Position')
+    eas_harmonized_df = eas_harmonized_df.sort_values('SNP')
     
-    eur_final.to_csv(eur_harmonized, sep='\t', index=False)
+    eur_output = eur_final[['SNP', 'A1', 'A2', 'BETA', 'SE']].copy()
+    
+    eur_output.to_csv(eur_harmonized, sep='\t', index=False)
     eas_harmonized_df.to_csv(eas_harmonized, sep='\t', index=False)
     
     logger.debug(
