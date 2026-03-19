@@ -342,6 +342,17 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     logger.debug(f"  EUR bfile: {eur_bfile}")
     logger.debug(f"  EAS bfile: {eas_bfile}")
     
+    eur_df_check = pd.read_csv(eur_sumstats, sep='\t', nrows=3)
+    eas_df_check = pd.read_csv(eas_sumstats, sep='\t', nrows=3)
+    
+    logger.debug(f"EUR harmonized file first 3 rows:")
+    logger.debug(f"\n{eur_df_check.to_string()}")
+    logger.debug(f"EUR columns: {list(eur_df_check.columns)}")
+    
+    logger.debug(f"EAS harmonized file first 3 rows:")
+    logger.debug(f"\n{eas_df_check.to_string()}")
+    logger.debug(f"EAS columns: {list(eas_df_check.columns)}")
+    
     cmd = [
         str(SUSIEX_BIN),
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
@@ -349,14 +360,6 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
         "--chr", str(chrom),
         "--bp", f"{start},{end}",
-        "--chr_col", "2,2",
-        "--snp_col", "1,1",
-        "--bp_col", "3,3",
-        "--a1_col", "4,4",
-        "--a2_col", "5,5",
-        "--eff_col", "6,6",
-        "--se_col", "7,7",
-        "--pval_col", "8,8",
         "--pop", "EUR,EAS",
         "--n_sig", "5",
         "--pval_thresh", "1",
@@ -366,7 +369,8 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         "--out_name", output_prefix.name
     ]
     
-    logger.debug(f"SuSiEx command: {' '.join(cmd)}")
+    logger.debug(f"SuSiEx command (without explicit column indices):")
+    logger.debug(f"{' '.join(cmd)}")
     
     result = subprocess.run(
         cmd,
@@ -496,6 +500,14 @@ def process_single_locus(args):
     except Exception as e:
         logger.error(f"[{locus_id}] Exception: {e}")
         return (locus_id, False, f"Exception: {e}")
+    
+    finally:
+        if tmp_path.exists():
+            try:
+                shutil.rmtree(tmp_path)
+                logger.debug(f"[{locus_id}] Cleaned up temp directory: {tmp_path}")
+            except Exception as e:
+                logger.warning(f"[{locus_id}] Failed to clean up temp directory: {e}")
 
 
 def main():
