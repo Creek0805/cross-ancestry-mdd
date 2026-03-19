@@ -47,17 +47,17 @@ def parse_clumped_annotated(clumped_file, analysis_label, logger):
         logger: Logger instance
         
     Returns:
-        DataFrame with columns: rsid, SNP (BIM ID), CHR, BP, P, chr, pos, ref, alt, Analysis
+        DataFrame with columns: rsid, SNP (BIM ID), CHR, BP, P, Analysis
     """
     if not clumped_file.exists():
-        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis'])
     
     df = pd.read_csv(clumped_file, sep='\t', dtype=str)
     
     if df.empty:
-        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis'])
     
-    required_cols = ['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt']
+    required_cols = ['rsid', 'SNP', 'CHR', 'BP', 'P']
     for col in required_cols:
         if col not in df.columns:
             raise ValueError(f"Required column '{col}' not found in {clumped_file}")
@@ -72,22 +72,21 @@ def parse_clumped_annotated(clumped_file, analysis_label, logger):
         n_na = df[col].isna().sum()
         logger.debug(f"  {col}: {n_na}/{n_raw} NaN values")
     
-    df = df.dropna(subset=['rsid', 'chr', 'pos'])
+    df = df.dropna(subset=['rsid', 'CHR', 'BP'])
     
     n_dropped = n_raw - len(df)
     if n_dropped > 0:
-        logger.warning(f"[{analysis_label}] Dropped {n_dropped} rows with missing rsid/chr/pos")
+        logger.warning(f"[{analysis_label}] Dropped {n_dropped} rows with missing rsid/CHR/BP")
     
     if df.empty:
         logger.warning(f"[{analysis_label}] No valid rows after filtering missing coordinates")
-        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis'])
     
     df['Analysis'] = analysis_label
     df['BP'] = df['BP'].astype(int)
     df['P'] = df['P'].astype(float)
-    df['pos'] = df['pos'].astype(int)
     
-    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
+    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis']]
 
 
 def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
@@ -101,15 +100,15 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
         logger: Logger instance
         
     Returns:
-        DataFrame with columns: rsid, SNP (same as rsid), CHR, BP, P, chr, pos, ref, alt, Analysis
+        DataFrame with columns: rsid, SNP (same as rsid), CHR, BP, P, Analysis
     """
     if not clumped_file.exists():
-        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis'])
     
     df = pd.read_csv(clumped_file, sep=r'\s+', dtype=str)
     
     if df.empty:
-        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis'])
+        return pd.DataFrame(columns=['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis'])
     
     required_cols = ['CHR', 'SNP', 'BP', 'P']
     for col in required_cols:
@@ -122,26 +121,24 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
     df['P'] = df['P'].astype(float)
     
     chr_list = []
-    pos_list = []
+    bp_list = []
     n_unmatched = 0
     
     for rsid in df['rsid']:
         if rsid in meta_coord_dict:
             chr_val, pos_val = meta_coord_dict[rsid]
             chr_list.append(str(chr_val))
-            pos_list.append(int(pos_val))
+            bp_list.append(int(pos_val))
         else:
             chr_list.append(None)
-            pos_list.append(None)
+            bp_list.append(None)
             n_unmatched += 1
     
-    df['chr'] = chr_list
-    df['pos'] = pos_list
-    df['ref'] = None
-    df['alt'] = None
+    df['CHR'] = chr_list
+    df['BP'] = bp_list
     
     n_before = len(df)
-    df = df.dropna(subset=['chr', 'pos'])
+    df = df.dropna(subset=['CHR', 'BP'])
     n_after = len(df)
     
     if n_unmatched > 0:
@@ -150,7 +147,7 @@ def parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger):
             f"{n_before - n_after} rows dropped"
         )
     
-    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'chr', 'pos', 'ref', 'alt', 'Analysis']]
+    return df[['rsid', 'SNP', 'CHR', 'BP', 'P', 'Analysis']]
 
 
 def load_meta_results(meta_file, analysis_type):
