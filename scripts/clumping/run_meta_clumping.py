@@ -39,17 +39,18 @@ def setup_logging(output_dir):
 
 def build_bim_index(bfile, logger):
     """
-    Parse a PLINK .bim file and build a positional lookup index.
+    Parse a PLINK .bim file and build a positional lookup index keyed by (CHR, POS).
 
-    BIM SNP_ID format: CHR:POS:A1:A2 (integer chromosome, no prefix).
-    Index covers both allele orderings for transparent mismatch handling.
+    Allele information is intentionally excluded from the key to maximise
+    cross-dataset matching coverage. Where duplicate (CHR, POS) entries exist
+    in the BIM, the first occurrence is retained.
 
     Args:
         bfile:  Path prefix of the PLINK binary fileset (no extension).
         logger: Logger instance.
 
     Returns:
-        Dict keyed by (chr_str, pos_int, a1_upper, a2_upper) -> bim_snp_id.
+        Dict keyed by (chr_str, pos_int) -> bim_snp_id.
         Returns an empty dict if the .bim file cannot be read.
     """
     bim_path = Path(str(bfile) + '.bim')
@@ -65,16 +66,16 @@ def build_bim_index(bfile, logger):
         dtype={'CHR': str, 'POS': int, 'A1': str, 'A2': str}
     )
 
+    # Build (CHR, POS) -> SNP_ID index; first occurrence wins on duplicate positions.
     bim_index = {}
     for row in bim_df.itertuples(index=False):
-        a1 = row.A1.upper()
-        a2 = row.A2.upper()
-        bim_index[(row.CHR, row.POS, a1, a2)] = row.SNP_ID
-        bim_index[(row.CHR, row.POS, a2, a1)] = row.SNP_ID
+        key = (row.CHR, row.POS)
+        if key not in bim_index:
+            bim_index[key] = row.SNP_ID
 
     logger.info(
         f"BIM index built: {len(bim_df)} variants, "
-        f"{len(bim_index)} lookup entries (bidirectional allele keys)"
+        f"{len(bim_index)} unique (CHR, POS) entries"
     )
     return bim_index
 
@@ -85,9 +86,9 @@ def reformat_snp_ids(input_file, snp_field, p_field,
     """
     Rewrite association file SNP IDs to match BIM CHR:POS:A1:A2 format.
 
-    METAL output uses Chromosome/Position columns (integer, hg38).
-    MR-MEGA cleaned output uses Chromosome/Position columns as well.
-    Both are handled via the caller-specified chr_field / pos_field args.
+    Matching is performed solely on (CHR, POS) coordinates. Allele columns
+    are retained in the output but are not used for lookup, maximising the
+    number of variants forwarded to PLINK clumping.
 
     Args:
         input_file:  Path to the original association results file.
@@ -95,9 +96,9 @@ def reformat_snp_ids(input_file, snp_field, p_field,
         p_field:     Column name for the P-value.
         chr_field:   Column name for chromosome.
         pos_field:   Column name for base-pair position.
-        a1_field:    Column name for effect allele.
-        a2_field:    Column name for non-effect allele.
-        bim_index:   Dict from build_bim_index: (CHR,POS,A1,A2) -> bim_id.
+        a1_field:    Column name for effect allele (retained in output, not used for lookup).
+        a2_field:    Column name for non-effect allele (retained in output, not used for lookup).
+        bim_index:   Dict from build_bim_index: (chr_str, pos_int) -> bim_id.
         tmp_dir:     Directory for the temporary reformatted output file.
         logger:      Logger instance.
 
@@ -115,8 +116,8 @@ def reformat_snp_ids(input_file, snp_field, p_field,
     n_raw = len(df)
     logger.info(f"Loaded {n_raw} rows from {Path(input_file).name}")
 
-    # Validate required columns exist before processing.
-    for col in [snp_field, p_field, chr_field, pos_field, a1_field, a2_field]:
+    # Validate that the minimum required columns are present.
+    for col in [snp_field, p_field, chr_field, pos_field]:
         if col not in df.columns:
             logger.error(
                 f"Required column '{col}' not found in {Path(input_file).name}. "
@@ -129,8 +130,6 @@ def reformat_snp_ids(input_file, snp_field, p_field,
 
     for row in df.itertuples(index=False):
         chr_val = str(getattr(row, chr_field)).strip()
-        a1      = str(getattr(row, a1_field)).upper().strip()
-        a2      = str(getattr(row, a2_field)).upper().strip()
 
         try:
             pos_val = int(float(getattr(row, pos_field)))
@@ -139,7 +138,8 @@ def reformat_snp_ids(input_file, snp_field, p_field,
             matched_ids.append(None)
             continue
 
-        bim_id = bim_index.get((chr_val, pos_val, a1, a2))
+        # Coordinate-only lookup: allele strand/encoding differences are irrelevant.
+        bim_id = bim_index.get((chr_val, pos_val))
         if bim_id is not None:
             matched_ids.append(bim_id)
             matched_mask.append(True)
@@ -160,8 +160,8 @@ def reformat_snp_ids(input_file, snp_field, p_field,
 
     if n_matched == 0:
         logger.error(
-            "No SNPs matched BIM index. Verify CHR/POS/allele columns "
-            "in the association file align with the reference panel build."
+            "No SNPs matched BIM index. Verify CHR/POS columns in the "
+            "association file align with the reference panel genome build."
         )
         return None
 
@@ -236,8 +236,8 @@ def main():
       - EUR: 1000G EUR Phase3 deduped panel; BIM uses rsIDs; no reformatting needed.
       - EAS: 1000G EAS Phase3 deduped panel; BIM uses rsIDs; no reformatting needed.
       - CROSS (METAL): mixed-ancestry 1kg_hg38_filtered panel restricted to
-            mixed_fixed.keep; BIM uses CHR:POS:A1:A2; SNP IDs reformatted via
-            Chromosome/Position columns from METAL TRACKPOSITIONS ON output.
+            mixed_fixed.keep; BIM uses CHR:POS:A1:A2 IDs; SNP IDs remapped via
+            (CHR, POS) coordinate-only lookup against the BIM index.
       - MR-MEGA: same mixed-ancestry panel and keep file as CROSS;
             uses Chromosome/Position/EA/NEA column names from mrmega_cleaned.result.
 
@@ -283,7 +283,7 @@ def main():
 
     # Task definitions.
     # reformat=False: input SNP IDs already match BIM rsID format (EUR/EAS panels).
-    # reformat=True:  SNP IDs must be mapped to CHR:POS:A1:A2 via positional lookup
+    # reformat=True:  SNP IDs must be remapped to CHR:POS:A1:A2 via (CHR, POS) lookup
     #                 (mixed-ancestry panel uses CHR:POS:A1:A2 BIM format).
     tasks = [
         {
@@ -301,7 +301,6 @@ def main():
         },
         {
             'name':       'METAL_EAS',
-            # Filename: EAS_MDD_meta1.tbl (no underscore before 1).
             'input_file': project_root / 'result/metal/EAS_MDD_metal.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
@@ -328,7 +327,6 @@ def main():
         },
         {
             'name':       'MRMEGA',
-            # Filename: mrmega_cleaned.result per confirmed directory listing.
             'input_file': project_root / 'result/mrmega/mrmega_cleaned.result',
             'snp_field':  'MarkerName',
             'p_field':    'P-value_association',
