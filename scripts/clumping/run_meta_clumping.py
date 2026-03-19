@@ -5,6 +5,7 @@ from pathlib import Path
 from datetime import datetime
 
 import pandas as pd
+import numpy as np
 
 
 def setup_logging(output_dir):
@@ -40,8 +41,8 @@ def build_bim_index(bfile, logger):
     """
     Parse a PLINK .bim file and build a positional lookup index.
 
-    Covers both allele orderings so that association file allele order
-    mismatches are handled transparently.
+    BIM SNP_ID format: CHR:POS:A1:A2 (integer chromosome, no prefix).
+    Index covers both allele orderings for transparent mismatch handling.
 
     Args:
         bfile:  Path prefix of the PLINK binary fileset (no extension).
@@ -84,10 +85,9 @@ def reformat_snp_ids(input_file, snp_field, p_field,
     """
     Rewrite association file SNP IDs to match BIM CHR:POS:A1:A2 format.
 
-    Required when the reference panel BIM uses CHR:POS:A1:A2 notation
-    (e.g., the mixed-ancestry 1kg_hg38_filtered panel). METAL
-    TRACKPOSITIONS ON guarantees that CHR and POS in the output reflect
-    true per-chromosome hg38 coordinates from the first input cohort.
+    METAL output uses Chromosome/Position columns (integer, hg38).
+    MR-MEGA cleaned output uses Chromosome/Position columns as well.
+    Both are handled via the caller-specified chr_field / pos_field args.
 
     Args:
         input_file:  Path to the original association results file.
@@ -115,7 +115,16 @@ def reformat_snp_ids(input_file, snp_field, p_field,
     n_raw = len(df)
     logger.info(f"Loaded {n_raw} rows from {Path(input_file).name}")
 
-    matched_ids = []
+    # Validate required columns exist before processing.
+    for col in [snp_field, p_field, chr_field, pos_field, a1_field, a2_field]:
+        if col not in df.columns:
+            logger.error(
+                f"Required column '{col}' not found in {Path(input_file).name}. "
+                f"Available columns: {list(df.columns)}"
+            )
+            return None
+
+    matched_ids  = []
     matched_mask = []
 
     for row in df.itertuples(index=False):
@@ -138,14 +147,11 @@ def reformat_snp_ids(input_file, snp_field, p_field,
             matched_ids.append(None)
             matched_mask.append(False)
 
+    mask_arr      = np.array(matched_mask)
     df['_BIM_ID'] = matched_ids
-    df_matched   = df[[m for m in matched_mask]].copy()
-    # Boolean indexing using the mask list directly.
-    import numpy as np
-    mask_arr     = np.array(matched_mask)
-    df_matched   = df[mask_arr].copy()
-    n_matched    = len(df_matched)
-    n_unmatched  = n_raw - n_matched
+    df_matched    = df[mask_arr].copy()
+    n_matched     = len(df_matched)
+    n_unmatched   = n_raw - n_matched
 
     logger.info(
         f"BIM ID matching: {n_matched} matched, {n_unmatched} unmatched "
@@ -230,9 +236,16 @@ def main():
       - EUR: 1000G EUR Phase3 deduped panel; BIM uses rsIDs; no reformatting needed.
       - EAS: 1000G EAS Phase3 deduped panel; BIM uses rsIDs; no reformatting needed.
       - CROSS (METAL): mixed-ancestry 1kg_hg38_filtered panel restricted to
-            mixed_fixed.keep; BIM uses CHR:POS:A1:A2; SNP IDs are reformatted
-            using CHR/POS columns already present in METAL TRACKPOSITIONS ON output.
-      - MR-MEGA: same mixed-ancestry panel and keep file as CROSS.
+            mixed_fixed.keep; BIM uses CHR:POS:A1:A2; SNP IDs reformatted via
+            Chromosome/Position columns from METAL TRACKPOSITIONS ON output.
+      - MR-MEGA: same mixed-ancestry panel and keep file as CROSS;
+            uses Chromosome/Position/EA/NEA column names from mrmega_cleaned.result.
+
+    METAL output column schema (all three files):
+        Chromosome, Position, MarkerName, Allele1, Allele2, Effect, StdErr, P-value, ...
+
+    MR-MEGA cleaned output column schema:
+        MarkerName, Chromosome, Position, EA, NEA, ..., P-value_association, ...
     """
     project_root   = Path(__file__).resolve().parent.parent.parent
     plink_bin      = project_root / 'software/plink_projects/plink'
@@ -254,10 +267,9 @@ def main():
     logger.info(f"Mixed-ancestry keep: {mixed_keep}")
     logger.info(f"Output directory   : {output_dir}")
 
-    # Validate critical shared paths.
     for label, path in [
-        ("PLINK binary",           plink_bin),
-        ("Mixed-ancestry keep",    mixed_keep),
+        ("PLINK binary",        plink_bin),
+        ("Mixed-ancestry keep", mixed_keep),
     ]:
         if not path.exists():
             logger.error(f"{label} not found: {path}")
@@ -270,17 +282,17 @@ def main():
         raise RuntimeError("BIM index construction failed.")
 
     # Task definitions.
-    # reformat=False: SNP IDs in the input file already match the BIM (rsID panels).
-    # reformat=True:  SNP IDs must be converted to CHR:POS:A1:A2 via positional lookup
-    #                 before PLINK clumping (CHR:POS:A1:A2 BIM panels).
+    # reformat=False: input SNP IDs already match BIM rsID format (EUR/EAS panels).
+    # reformat=True:  SNP IDs must be mapped to CHR:POS:A1:A2 via positional lookup
+    #                 (mixed-ancestry panel uses CHR:POS:A1:A2 BIM format).
     tasks = [
         {
             'name':       'METAL_EUR',
             'input_file': project_root / 'result/metal/EUR_MDD_meta_1.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
-            'chr_field':  'CHR',
-            'pos_field':  'POS',
+            'chr_field':  'Chromosome',
+            'pos_field':  'Position',
             'a1_field':   'Allele1',
             'a2_field':   'Allele2',
             'bfile':      ref_eur_panel,
@@ -289,11 +301,12 @@ def main():
         },
         {
             'name':       'METAL_EAS',
-            'input_file': project_root / 'result/metal/EAS_MDD_meta_1.tbl',
+            # Filename: EAS_MDD_meta1.tbl (no underscore before 1).
+            'input_file': project_root / 'result/metal/EAS_MDD_meta1.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
-            'chr_field':  'CHR',
-            'pos_field':  'POS',
+            'chr_field':  'Chromosome',
+            'pos_field':  'Position',
             'a1_field':   'Allele1',
             'a2_field':   'Allele2',
             'bfile':      ref_eas_panel,
@@ -305,8 +318,8 @@ def main():
             'input_file': project_root / 'result/metal/CROSS_ANCESTRY_MDD_meta_1.tbl',
             'snp_field':  'MarkerName',
             'p_field':    'P-value',
-            'chr_field':  'CHR',
-            'pos_field':  'POS',
+            'chr_field':  'Chromosome',
+            'pos_field':  'Position',
             'a1_field':   'Allele1',
             'a2_field':   'Allele2',
             'bfile':      ref_full_panel,
@@ -315,13 +328,14 @@ def main():
         },
         {
             'name':       'MRMEGA',
-            'input_file': project_root / 'result/mrmega/mrmega_results_cleaned.txt',
+            # Filename: mrmega_cleaned.result per confirmed directory listing.
+            'input_file': project_root / 'result/mrmega/mrmega_cleaned.result',
             'snp_field':  'MarkerName',
             'p_field':    'P-value_association',
-            'chr_field':  'CHR',
-            'pos_field':  'POS',
-            'a1_field':   'Allele1',
-            'a2_field':   'Allele2',
+            'chr_field':  'Chromosome',
+            'pos_field':  'Position',
+            'a1_field':   'EA',
+            'a2_field':   'NEA',
             'bfile':      ref_full_panel,
             'keep_file':  mixed_keep,
             'reformat':   True,
@@ -342,19 +356,18 @@ def main():
                 fail_count += 1
                 continue
 
-            # Determine the actual clumping input: original or reformatted.
             if task['reformat']:
                 clump_input = reformat_snp_ids(
-                    input_file   = input_file,
-                    snp_field    = task['snp_field'],
-                    p_field      = task['p_field'],
-                    chr_field    = task['chr_field'],
-                    pos_field    = task['pos_field'],
-                    a1_field     = task['a1_field'],
-                    a2_field     = task['a2_field'],
-                    bim_index    = bim_index_mixed,
-                    tmp_dir      = tmp_dir,
-                    logger       = logger,
+                    input_file = input_file,
+                    snp_field  = task['snp_field'],
+                    p_field    = task['p_field'],
+                    chr_field  = task['chr_field'],
+                    pos_field  = task['pos_field'],
+                    a1_field   = task['a1_field'],
+                    a2_field   = task['a2_field'],
+                    bim_index  = bim_index_mixed,
+                    tmp_dir    = tmp_dir,
+                    logger     = logger,
                 )
                 if clump_input is None:
                     logger.error(f"[{name}] SNP ID reformatting failed. Skipping.")
