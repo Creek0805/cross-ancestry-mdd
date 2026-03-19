@@ -10,9 +10,8 @@ Workflow per locus:
      - If EAS_A1 == EUR_A1: keep as-is
      - If EAS_A1 == EUR_A2: flip EAS_BETA and swap A1/A2
      - If no match: remove SNP (ambiguous or tri-allelic)
-  4. Extract LD matrices using PLINK for EUR and EAS reference panels
-  5. Run SuSiEx to get PIP and credible sets
-  6. Save results per locus
+  4. Run SuSiEx with PLINK reference panels (SuSiEx internally calculates LD)
+  5. Save results per locus
 
 Optimized for 64-core 128GB RAM server with parallel processing across loci.
 """
@@ -36,7 +35,6 @@ LOCI_TABLE = Path("result/clumping/independent_loci_merged.txt")
 META_EUR = Path("result/metal/EUR_MDD_metal.tbl")
 META_EAS = Path("result/metal/EAS_MDD_metal.tbl")
 
-PLINK_BIN = Path("software/plink_projects/plink")
 BFILE_EUR = Path("ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped")
 BFILE_EAS = Path("ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped")
 
@@ -296,62 +294,18 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
     return True
 
 
-def extract_ld_matrix(bfile: Path, snp_list: Path, output_prefix: Path,
-                     ancestry: str, logger: logging.Logger) -> bool:
-    """
-    Extract LD matrix using PLINK with single thread.
-    
-    Args:
-        bfile: PLINK bfile prefix
-        snp_list: SNP list file
-        output_prefix: Output prefix for LD file
-        ancestry: Ancestry label (EUR or EAS)
-        logger: Logger instance
-        
-    Returns:
-        True if successful, False otherwise
-    """
-    ld_file = Path(str(output_prefix) + '.ld')
-    
-    cmd = [
-        str(PLINK_BIN),
-        "--bfile", str(bfile),
-        "--extract", str(snp_list),
-        "--r", "square",
-        "--out", str(output_prefix),
-        "--threads", "1",
-        "--allow-no-sex"
-    ]
-    
-    logger.debug(f"[{ancestry}] PLINK LD command: {' '.join(cmd)}")
-    
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    
-    if result.returncode != 0:
-        logger.error(f"[{ancestry}] PLINK LD extraction failed: {result.stderr}")
-        return False
-    
-    if not ld_file.exists():
-        logger.error(f"[{ancestry}] LD file not created: {ld_file}")
-        return False
-    
-    logger.debug(f"[{ancestry}] LD matrix extracted: {ld_file}")
-    
-    return True
-
-
 def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
-              eur_ld: Path, eas_ld: Path,
+              eur_bfile: Path, eas_bfile: Path,
               output_prefix: Path, chrom: str, start: int, end: int,
               logger: logging.Logger) -> bool:
     """
-    Run SuSiEx fine-mapping with complete parameter set and enhanced error capture.
+    Run SuSiEx fine-mapping with reference panel bfiles (SuSiEx calculates LD internally).
     
     Args:
         eur_sumstats: EUR summary statistics file
         eas_sumstats: EAS summary statistics file
-        eur_ld: EUR LD matrix file
-        eas_ld: EAS LD matrix file
+        eur_bfile: EUR PLINK bfile prefix
+        eas_bfile: EAS PLINK bfile prefix
         output_prefix: Output prefix
         chrom: Chromosome
         start: Start position
@@ -361,7 +315,7 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     Returns:
         True if successful, False otherwise
     """
-    for f in [eur_sumstats, eas_sumstats, eur_ld, eas_ld]:
+    for f in [eur_sumstats, eas_sumstats]:
         if not f.exists():
             logger.error(f"Input file missing: {f}")
             return False
@@ -369,16 +323,24 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
             logger.error(f"Input file empty: {f}")
             return False
     
-    logger.debug(f"Input file validation passed:")
+    for bfile in [eur_bfile, eas_bfile]:
+        required_extensions = ['.bed', '.bim', '.fam']
+        for ext in required_extensions:
+            bfile_component = Path(str(bfile) + ext)
+            if not bfile_component.exists():
+                logger.error(f"PLINK bfile component missing: {bfile_component}")
+                return False
+    
+    logger.debug(f"Input validation passed:")
     logger.debug(f"  EUR sumstats: {eur_sumstats} ({eur_sumstats.stat().st_size} bytes)")
     logger.debug(f"  EAS sumstats: {eas_sumstats} ({eas_sumstats.stat().st_size} bytes)")
-    logger.debug(f"  EUR LD: {eur_ld} ({eur_ld.stat().st_size} bytes)")
-    logger.debug(f"  EAS LD: {eas_ld} ({eas_ld.stat().st_size} bytes)")
+    logger.debug(f"  EUR bfile: {eur_bfile}")
+    logger.debug(f"  EAS bfile: {eas_bfile}")
     
     cmd = [
         str(SUSIEX_BIN),
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
-        "--ld_file", f"{eur_ld},{eas_ld}",
+        "--ref_file", f"{eur_bfile},{eas_bfile}",
         "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
         "--pop", "EUR,EAS",
         "--chr", str(chrom),
@@ -466,9 +428,11 @@ def process_single_locus(args):
     
     logger.info(f"[{locus_id}] Processing chr{chrom}:{start}-{end}")
     
-    with tempfile.TemporaryDirectory(prefix=f"{locus_id}_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        
+    tmp_dir = tempfile.mkdtemp(prefix=f"{locus_id}_", dir=locus_dir)
+    tmp_path = Path(tmp_dir)
+    logger.debug(f"[{locus_id}] Temp directory: {tmp_dir}")
+    
+    try:
         eur_sumstats = tmp_path / "EUR_sumstats.txt"
         eas_sumstats = tmp_path / "EAS_sumstats.txt"
         
@@ -495,43 +459,30 @@ def process_single_locus(args):
                                  eur_harmonized, eas_harmonized, logger):
             return (locus_id, False, "Harmonization failed")
         
-        harmonized_snp_list = tmp_path / "harmonized_snplist.txt"
         harmonized_df = pd.read_csv(eur_harmonized, sep='\t')
-        harmonized_df['SNP'].to_csv(harmonized_snp_list, index=False, header=False)
-        
         n_harmonized = len(harmonized_df)
         logger.debug(f"[{locus_id}] {n_harmonized} SNPs after harmonization")
         
         if n_harmonized < 10:
             return (locus_id, False, f"Too few SNPs ({n_harmonized}) after harmonization")
         
-        eur_ld_prefix = tmp_path / "EUR_ld"
-        eas_ld_prefix = tmp_path / "EAS_ld"
-        
-        logger.debug(f"[{locus_id}] Step 3: Extracting EUR LD matrix (single-threaded)")
-        if not extract_ld_matrix(BFILE_EUR, harmonized_snp_list, eur_ld_prefix, "EUR", logger):
-            return (locus_id, False, "EUR LD extraction failed")
-        
-        logger.debug(f"[{locus_id}] Step 3: Extracting EAS LD matrix (single-threaded)")
-        if not extract_ld_matrix(BFILE_EAS, harmonized_snp_list, eas_ld_prefix, "EAS", logger):
-            return (locus_id, False, "EAS LD extraction failed")
-        
-        eur_ld_file = Path(str(eur_ld_prefix) + '.ld')
-        eas_ld_file = Path(str(eas_ld_prefix) + '.ld')
-        
         output_prefix = locus_dir / f"{locus_id}_susiex"
         
-        logger.debug(f"[{locus_id}] Step 4: Running SuSiEx with enhanced error capture")
-        if not run_susiex(eur_harmonized, eas_harmonized, eur_ld_file, eas_ld_file,
+        logger.debug(f"[{locus_id}] Step 3: Running SuSiEx with reference panels (internal LD calculation)")
+        if not run_susiex(eur_harmonized, eas_harmonized, BFILE_EUR, BFILE_EAS,
                          output_prefix, chrom, start, end, logger):
             return (locus_id, False, "SuSiEx failed")
         
         shutil.copy(eur_harmonized, locus_dir / "EUR_sumstats_harmonized.txt")
         shutil.copy(eas_harmonized, locus_dir / "EAS_sumstats_harmonized.txt")
-    
-    logger.info(f"[{locus_id}] Successfully completed fine-mapping")
-    
-    return (locus_id, True, f"{n_harmonized} SNPs fine-mapped")
+        
+        logger.info(f"[{locus_id}] Successfully completed fine-mapping")
+        
+        return (locus_id, True, f"{n_harmonized} SNPs fine-mapped")
+        
+    except Exception as e:
+        logger.error(f"[{locus_id}] Exception: {e}")
+        return (locus_id, False, f"Exception: {e}")
 
 
 def main():
@@ -545,8 +496,7 @@ def main():
          a. Extract EUR and EAS summary statistics from pre-loaded DataFrames
          b. Identify common SNPs
          c. Harmonize alleles (vectorized)
-         d. Extract LD matrices (single-threaded PLINK)
-         e. Run SuSiEx with enhanced error capture
+         d. Run SuSiEx with PLINK reference panels (SuSiEx calculates LD internally)
       4. Collect and report results
     """
     logger = setup_logging(OUTPUT_DIR)
