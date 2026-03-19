@@ -37,8 +37,8 @@ META_EUR = Path("result/metal/EUR_MDD_metal.tbl")
 META_EAS = Path("result/metal/EAS_MDD_metal.tbl")
 
 PLINK_BIN = Path("software/plink_projects/plink")
-BFILE_EUR = Path("ref_data/plink2_1kg/EUR_1KG")
-BFILE_EAS = Path("ref_data/plink2_1kg/EAS_1KG")
+BFILE_EUR = Path("ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped")
+BFILE_EAS = Path("ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped")
 
 SUSIEX_BIN = Path("software/SuSiEx/bin_static/SuSiEx")
 
