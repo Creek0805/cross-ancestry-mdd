@@ -152,7 +152,7 @@ def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
     n_unmatched = n_raw - n_matched
 
     logger.info(
-        f"BIM ID matching: {n_matched} matched, {n_unmatunded} unmatched "
+        f"BIM ID matching: {n_matched} matched, {n_unmatched} unmatched "
         f"(unmatched rows excluded from clumping input)"
     )
 
