@@ -400,4 +400,83 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
         )
 
     # Reorder: annotation columns immediately follow the PLINK SNP/BP/P columns.
-    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P',
+    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P', 'rsid', 'chr', 'pos', 'ref', 'alt']
+    other_cols = [c for c in annotated.columns if c not in front_cols]
+    annotated = annotated[front_cols + other_cols]
+
+    return annotated
+
+
+# ---------------------------------------------------------------------------
+# Main workflow
+# ---------------------------------------------------------------------------
+
+def main():
+    """
+    Main workflow orchestrator:
+      1. Setup logging.
+      2. Build BIM index once for all analyses.
+      3. Loop through each meta-analysis configuration:
+         - Load and reformat to BIM ID format.
+         - Run PLINK clumping.
+         - Parse and annotate results.
+         - Save final output.
+    """
+    logger = setup_logging(OUTPUT_DIR)
+    logger.info("=" * 70)
+    logger.info("Trans-ancestry LD clumping pipeline started")
+    logger.info("=" * 70)
+
+    # Build BIM index once (shared across all analyses).
+    bim_index = build_bim_index(BFILE, logger)
+    if not bim_index:
+        logger.error("Failed to build BIM index. Exiting.")
+        sys.exit(1)
+
+    # Create temporary directory for intermediate PLINK input files.
+    with tempfile.TemporaryDirectory(prefix="plink_clump_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        logger.info(f"Temporary directory created: {tmp_path}")
+
+        for analysis in ANALYSES:
+            label = analysis["label"]
+            logger.info("-" * 70)
+            logger.info(f"Processing analysis: {label}")
+            logger.info("-" * 70)
+
+            # Step 1: Load meta results and reformat to BIM ID space.
+            tmp_file, id_map = load_and_reformat(
+                analysis, bim_index, tmp_path, logger
+            )
+            if tmp_file is None or id_map is None:
+                logger.error(f"[{label}] Skipping due to reformatting failure")
+                continue
+
+            # Step 2: Run PLINK clumping.
+            output_prefix = tmp_path / f"{label}_clump"
+            success = run_plink_clumping(tmp_file, output_prefix, label, logger)
+            if not success:
+                logger.error(f"[{label}] Skipping due to PLINK failure")
+                continue
+
+            # Step 3: Parse .clumped output and annotate with rsID + coordinates.
+            annotated = parse_and_annotate(output_prefix, id_map, label, logger)
+            if annotated.empty:
+                logger.warning(f"[{label}] No results to save")
+                continue
+
+            # Step 4: Save final annotated results.
+            output_file = OUTPUT_DIR / f"{label}_clumped_annotated.txt"
+            annotated.to_csv(output_file, sep='\t', index=False)
+            logger.info(
+                f"[{label}] Final annotated results saved: "
+                f"{output_file} ({len(annotated)} loci)"
+            )
+
+    logger.info("=" * 70)
+    logger.info("Trans-ancestry LD clumping pipeline completed")
+    logger.info("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
