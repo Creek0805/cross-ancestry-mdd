@@ -255,13 +255,18 @@ def main() -> None:
 
     All paths are resolved relative to the project root inferred from this
     script's location (projects/<name>/scripts/clumping/ -> projects/<name>/).
+
+    Input panel: ref_data/plink2_1kg/1kg_hg38_filtered (complete bed/bim/fam).
+    The MixedPanel_503EUR_90JPT_139CHBCHS_hg38 fileset has no .bed file and
+    cannot be used directly with plink --bfile; 1kg_hg38_filtered carries the
+    same CHR:POS:A1:A2 BIM format and has the full fileset.
     """
     project_root = Path(__file__).resolve().parent.parent.parent
 
     metal_file     = project_root / 'result/metal/CROSS_ANCESTRY_MDD_metal.tbl'
     mapping_output = project_root / 'ref_data/bim_to_rsid_mapping.txt'
     plink_bin      = project_root / 'software/plink_projects/plink'
-    input_prefix   = project_root / 'ref_data/plink2_1kg/MixedPanel_503EUR_90JPT_139CHBCHS_hg38'
+    input_prefix   = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
     output_prefix  = project_root / 'ref_data/plink2_1kg/MixedPanel_rsid'
     log_dir        = project_root / 'result/clumping'
     threads        = 16
@@ -279,6 +284,7 @@ def main() -> None:
     for label, path in [
         ("METAL file",    metal_file),
         ("PLINK binary",  plink_bin),
+        ("Input BED",     Path(str(input_prefix) + '.bed')),
         ("Input BIM",     Path(str(input_prefix) + '.bim')),
     ]:
         if not path.exists():

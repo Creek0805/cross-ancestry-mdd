@@ -1,11 +1,7 @@
 import subprocess
 import logging
-import tempfile
 from pathlib import Path
 from datetime import datetime
-
-import pandas as pd
-import numpy as np
 
 
 def setup_logging(output_dir):
@@ -95,10 +91,4 @@ def main():
     Entry point for the META analysis clumping pipeline.
 
     Reference panel strategy:
-      - EUR: 1000G EUR Phase3 deduped panel; BIM uses rsIDs; direct clumping.
-      - EAS: 1000G EAS Phase3 deduped panel; BIM uses rsIDs; direct clumping.
-      - CROSS (METAL): MixedPanel_rsid (pre-renamed by update_mixed_panel_ids.py);
-            BIM now carries rsIDs; MarkerName in METAL output is rsID; direct clumping.
-      - MR-MEGA: same MixedPanel_rsid panel; MarkerName is rsID; direct clumping.
-
-    Prerequisite: run scripts/clumping/update_mixed_panel_ids.py once
+      - EUR: 1000G EUR Phase3 deduped panel; BIM
