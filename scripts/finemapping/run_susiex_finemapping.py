@@ -223,7 +223,7 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
                      logger: logging.Logger) -> bool:
     """
     Harmonize EAS alleles to EUR reference using vectorized pandas operations.
-    Output only the 5 columns required by SuSiEx: SNP, A1, A2, BETA, SE.
+    Output 8 columns required by SuSiEx: SNP, CHR, BP, A1, A2, BETA, SE, P.
     
     Harmonization rules:
     1. EUR A1 is the reference effect allele
@@ -272,15 +272,17 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
     
     n_flipped = match_flipped[match_any].sum()
     
-    eas_harmonized_df = merged_valid[['SNP', 'A1', 'A2', 'BETA', 'SE']].copy()
+    eas_harmonized_df = merged_valid[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']].copy()
+    eas_harmonized_df = eas_harmonized_df.rename(columns={'Chromosome': 'CHR', 'Position': 'BP'})
     
     final_common_snps = set(eas_harmonized_df['SNP'])
     eur_final = eur_df[eur_df['SNP'].isin(final_common_snps)].copy()
     
     eur_final = eur_final.sort_values('Position')
-    eas_harmonized_df = eas_harmonized_df.sort_values('SNP')
+    eas_harmonized_df = eas_harmonized_df.sort_values('BP')
     
-    eur_output = eur_final[['SNP', 'A1', 'A2', 'BETA', 'SE']].copy()
+    eur_output = eur_final[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']].copy()
+    eur_output = eur_output.rename(columns={'Chromosome': 'CHR', 'Position': 'BP'})
     
     eur_output.to_csv(eur_harmonized, sep='\t', index=False)
     eas_harmonized_df.to_csv(eas_harmonized, sep='\t', index=False)
@@ -305,8 +307,8 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
     Run SuSiEx fine-mapping with reference panel bfiles (SuSiEx calculates LD internally).
     
     Args:
-        eur_sumstats: EUR summary statistics file
-        eas_sumstats: EAS summary statistics file
+        eur_sumstats: EUR summary statistics file (columns: SNP, CHR, BP, A1, A2, BETA, SE, P)
+        eas_sumstats: EAS summary statistics file (columns: SNP, CHR, BP, A1, A2, BETA, SE, P)
         eur_bfile: EUR PLINK bfile prefix
         eas_bfile: EAS PLINK bfile prefix
         output_prefix: Output prefix
@@ -345,9 +347,17 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
         "--ref_file", f"{eur_bfile},{eas_bfile}",
         "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
-        "--pop", "EUR,EAS",
         "--chr", str(chrom),
         "--bp", f"{start},{end}",
+        "--chr_col", "2,2",
+        "--snp_col", "1,1",
+        "--bp_col", "3,3",
+        "--a1_col", "4,4",
+        "--a2_col", "5,5",
+        "--eff_col", "6,6",
+        "--se_col", "7,7",
+        "--pval_col", "8,8",
+        "--pop", "EUR,EAS",
         "--n_sig", "5",
         "--pval_thresh", "1",
         "--maf", "0.01",
