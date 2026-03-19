@@ -108,8 +108,8 @@ def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
 
     Returns:
         Path to the temporary reformatted file, or None on failure.
-        The snp_field column in the output file is renamed to 'SNP_BIM' and
-        contains BIM-format IDs; p_field is preserved unchanged.
+        The snp_field column in the output file contains BIM-format IDs;
+        p_field is preserved unchanged.
     """
     logger.info(f"Reformatting SNP IDs for PLINK compatibility: {input_file}")
 
@@ -152,7 +152,7 @@ def reformat_snp_ids(input_file, snp_field, p_field, chr_field, pos_field,
     n_unmatched = n_raw - n_matched
 
     logger.info(
-        f"BIM ID matching: {n_matched} matched, {n_unmatched} unmatched "
+        f"BIM ID matching: {n_matched} matched, {n_unmatunded} unmatched "
         f"(unmatched rows excluded from clumping input)"
     )
 
@@ -238,6 +238,167 @@ def main():
         pre-processed to reformat MarkerName values to match BIM notation before
         PLINK is invoked.
     """
-    project_root  = Path(__file__).resolve().parent.parent.parent
-    plink_bin     = project_root / 'software/plink_projects/plink'
-    ref_eur_panel = project_root /
+    project_root   = Path(__file__).resolve().parent.parent.parent
+    plink_bin      = project_root / 'software/plink_projects/plink'
+    ref_eur_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
+    ref_eas_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
+    ref_full_panel = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
+    mixed_keep     = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
+    output_dir     = project_root / 'result/clumping'
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    logger = setup_logging(output_dir)
+
+    logger.info("Starting META results clumping pipeline")
+    logger.info(f"Project root       : {project_root}")
+    logger.info(f"PLINK binary       : {plink_bin}")
+    logger.info(f"EUR reference panel: {ref_eur_panel}")
+    logger.info(f"EAS reference panel: {ref_eas_panel}")
+    logger.info(f"Full 1KG hg38 panel: {ref_full_panel}")
+    logger.info(f"Mixed-ancestry keep: {mixed_keep}")
+    logger.info(f"Output directory   : {output_dir}")
+
+    # Validate critical paths.
+    if not plink_bin.exists():
+        logger.error(f"PLINK binary not found: {plink_bin}")
+        raise FileNotFoundError(f"PLINK binary not found: {plink_bin}")
+
+    if not mixed_keep.exists():
+        logger.error(f"Mixed-ancestry keep file not found: {mixed_keep}")
+        raise FileNotFoundError(f"Mixed-ancestry keep file not found: {mixed_keep}")
+
+    # Build BIM index for the mixed-ancestry panel (CHR:POS:A1:A2 format).
+    # This index is shared by both CROSS and MR-MEGA tasks.
+    bim_index_mixed = build_bim_index(ref_full_panel, logger)
+    if not bim_index_mixed:
+        logger.error("Failed to build BIM index for mixed-ancestry panel. Aborting.")
+        raise RuntimeError("BIM index construction failed.")
+
+    # Task definitions.
+    # Fields: name, input_file, snp_field, p_field, ref_panel, keep_file,
+    #         needs_reformat, chr_field, pos_field, a1_field, a2_field
+    tasks = [
+        {
+            'name':           'METAL_EUR',
+            'input_file':     project_root / 'result/metal/EUR_MDD_meta_1.tbl',
+            'snp_field':      'MarkerName',
+            'p_field':        'P-value',
+            'ref_panel':      ref_eur_panel,
+            'keep_file':      None,
+            'needs_reformat': False,
+            'output_prefix':  output_dir / 'EUR_MDD_clumped',
+        },
+        {
+            'name':           'METAL_EAS',
+            'input_file':     project_root / 'result/metal/EAS_MDD_meta_1.tbl',
+            'snp_field':      'MarkerName',
+            'p_field':        'P-value',
+            'ref_panel':      ref_eas_panel,
+            'keep_file':      None,
+            'needs_reformat': False,
+            'output_prefix':  output_dir / 'EAS_MDD_clumped',
+        },
+        {
+            'name':           'METAL_CROSS',
+            'input_file':     project_root / 'result/metal/CROSS_ANCESTRY_MDD_meta_1.tbl',
+            'snp_field':      'MarkerName',
+            'p_field':        'P-value',
+            'ref_panel':      ref_full_panel,
+            'keep_file':      mixed_keep,
+            'needs_reformat': True,
+            'chr_field':      'CHR',
+            'pos_field':      'POS',
+            'a1_field':       'Allele1',
+            'a2_field':       'Allele2',
+            'output_prefix':  output_dir / 'CROSS_ANCESTRY_MDD_clumped',
+        },
+        {
+            'name':           'MR-MEGA',
+            'input_file':     project_root / 'result/mrmega/mrmega_cleaned.result',
+            'snp_field':      'MarkerName',
+            'p_field':        'P-value_association',
+            'ref_panel':      ref_full_panel,
+            'keep_file':      mixed_keep,
+            'needs_reformat': True,
+            'chr_field':      'Chromosome',
+            'pos_field':      'Position',
+            'a1_field':       'EA',
+            'a2_field':       'NEA',
+            'output_prefix':  output_dir / 'mrmega_clumped',
+        },
+    ]
+
+    succeeded = 0
+    failed    = 0
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for task in tasks:
+            logger.info(f"Processing task: {task['name']}")
+            logger.info(f"Input file      : {task['input_file']}")
+            logger.info(f"Reference panel : {task['ref_panel']}")
+
+            if task.get('keep_file'):
+                logger.info(f"Keep file       : {task['keep_file']}")
+
+            if not task['input_file'].exists():
+                logger.error(f"Input file not found: {task['input_file']}. Skipping task.")
+                failed += 1
+                logger.info('-' * 80)
+                continue
+
+            clump_input = task['input_file']
+
+            # For panels with CHR:POS:A1:A2 BIM IDs, reformat SNP IDs before clumping.
+            if task.get('needs_reformat'):
+                clump_input = reformat_snp_ids(
+                    input_file=task['input_file'],
+                    snp_field=task['snp_field'],
+                    p_field=task['p_field'],
+                    chr_field=task['chr_field'],
+                    pos_field=task['pos_field'],
+                    a1_field=task['a1_field'],
+                    a2_field=task['a2_field'],
+                    bim_index=bim_index_mixed,
+                    tmp_dir=tmp_dir,
+                    logger=logger
+                )
+                if clump_input is None:
+                    logger.error(f"SNP ID reformatting failed for task {task['name']}. Skipping.")
+                    failed += 1
+                    logger.info('-' * 80)
+                    continue
+
+            success = run_plink_clumping(
+                plink_bin=plink_bin,
+                bfile=task['ref_panel'],
+                clump_file=clump_input,
+                snp_field=task['snp_field'],
+                p_field=task['p_field'],
+                output_prefix=task['output_prefix'],
+                logger=logger,
+                keep_file=task.get('keep_file')
+            )
+
+            if success:
+                clumped_file = Path(str(task['output_prefix']) + '.clumped')
+                if clumped_file.exists():
+                    logger.info(f"Clumped results saved to: {clumped_file}")
+                else:
+                    logger.warning(
+                        f"PLINK reported success but .clumped file not found: {clumped_file}. "
+                        f"Likely no SNPs passed the p1 threshold (5e-8) in this analysis."
+                    )
+                succeeded += 1
+                logger.info(f"Task {task['name']} completed")
+            else:
+                failed += 1
+                logger.error(f"Task {task['name']} failed")
+
+            logger.info('-' * 80)
+
+    logger.info("All clumping tasks completed")
+    logger.info(f"Summary: {succeeded} succeeded, {failed} failed out of {len(tasks)} total tasks")
+
+
+if __name__ == '__main__':
+    main()
