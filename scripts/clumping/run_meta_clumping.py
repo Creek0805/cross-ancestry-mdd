@@ -319,14 +319,14 @@ def main():
         for BIM matching. Coordinates for CROSS SNPs are resolved via MR-MEGA results,
         which carry standard per-chromosome hg38 positions.
     """
-    project_root    = Path(__file__).resolve().parent.parent.parent
-    plink_bin       = project_root / 'software/plink_projects/plink'
-    ref_eur_panel   = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
-    ref_eas_panel   = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
-    ref_full_panel  = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
-    mixed_keep      = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
-    mrmega_result   = project_root / 'result/mrmega/mrmega_cleaned.result'
-    output_dir      = project_root / 'result/clumping'
+    project_root   = Path(__file__).resolve().parent.parent.parent
+    plink_bin      = project_root / 'software/plink_projects/plink'
+    ref_eur_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EUR_Phase3_deduped'
+    ref_eas_panel  = project_root / 'ref_data/1000G_Phase3/1000G_EAS_Phase3_deduped'
+    ref_full_panel = project_root / 'ref_data/plink2_1kg/1kg_hg38_filtered'
+    mixed_keep     = project_root / 'ref_data/plink2_1kg/mixed_fixed.keep'
+    mrmega_result  = project_root / 'result/mrmega/mrmega_cleaned.result'
+    output_dir     = project_root / 'result/clumping'
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger = setup_logging(output_dir)
@@ -369,7 +369,4 @@ def main():
         raise RuntimeError("MR-MEGA coordinate index construction failed.")
 
     # Task definitions.
-    tasks = [
-        {
-            'name':           'METAL_EUR',
-            'input_file':     project_root /
+    # Fields: name, input_file, snp_field, p_field,
