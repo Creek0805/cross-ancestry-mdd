@@ -400,5 +400,4 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
         )
 
     # Reorder: annotation columns immediately follow the PLINK SNP/BP/P columns.
-    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P', 'rsid', 'chr', 'pos', 'ref', 'alt']
-    remaining  = [c for c in annotated.columns if c not in front_cols]
+    front_cols = ['CHR', 'F', 'SNP', 'BP', 'P',
