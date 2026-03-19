@@ -64,11 +64,19 @@ def parse_clumped_annotated(clumped_file, analysis_label, logger):
     
     n_raw = len(df)
     
-    df = df.dropna(subset=['rsid', 'SNP', 'chr', 'pos'])
+    logger.debug(f"[{analysis_label}] Sample of first 5 rows before filtering:")
+    logger.debug(f"\n{df[required_cols].head().to_string()}")
+    
+    logger.debug(f"[{analysis_label}] NaN counts per column:")
+    for col in required_cols:
+        n_na = df[col].isna().sum()
+        logger.debug(f"  {col}: {n_na}/{n_raw} NaN values")
+    
+    df = df.dropna(subset=['rsid', 'chr', 'pos'])
     
     n_dropped = n_raw - len(df)
     if n_dropped > 0:
-        logger.warning(f"[{analysis_label}] Dropped {n_dropped} rows with missing rsid/SNP/chr/pos")
+        logger.warning(f"[{analysis_label}] Dropped {n_dropped} rows with missing rsid/chr/pos")
     
     if df.empty:
         logger.warning(f"[{analysis_label}] No valid rows after filtering missing coordinates")
@@ -157,7 +165,7 @@ def load_meta_results(meta_file, analysis_type):
         DataFrame with rsid, P_value, BETA columns (and heterogeneity columns for MRMEGA)
     """
     if analysis_type == 'METAL':
-        df = pd.read_csv(meta_file, sep='\t')
+        df = pd.read_csv(meta_file, sep='\t', low_memory=False)
         df = df.dropna(subset=['MarkerName'])
         df['rsid'] = df['MarkerName']
         df['P_value'] = df['P-value']
@@ -165,7 +173,7 @@ def load_meta_results(meta_file, analysis_type):
         return df[['rsid', 'P_value', 'BETA']]
     
     elif analysis_type == 'MRMEGA':
-        df = pd.read_csv(meta_file, sep='\t')
+        df = pd.read_csv(meta_file, sep='\t', low_memory=False)
         df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
         df['rsid'] = df['MarkerName']
         df['P_value'] = df['P-value_association']
@@ -177,28 +185,51 @@ def load_meta_results(meta_file, analysis_type):
     return pd.DataFrame()
 
 
-def build_meta_coord_dict(meta_file):
+def build_meta_coord_dict(meta_file, logger):
     """
     Build coordinate mapping from METAL meta file for rsID-based clumped files.
     
     Args:
         meta_file: Path to METAL result file
+        logger: Logger instance
         
     Returns:
         Dict mapping rsid to (chr, pos)
     """
-    df = pd.read_csv(meta_file, sep='\t', dtype=str)
+    try:
+        df = pd.read_csv(meta_file, sep='\t', dtype=str, low_memory=False)
+    except pd.errors.ParserError as e:
+        logger.error(f"Failed to parse meta file with default parser: {e}")
+        logger.info("Attempting to read with Python engine...")
+        try:
+            df = pd.read_csv(meta_file, sep='\t', dtype=str, engine='python')
+        except Exception as e2:
+            logger.error(f"Failed to parse with Python engine: {e2}")
+            return {}
+    
     df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position'])
     
     coord_dict = {}
+    n_parsed = 0
+    n_failed = 0
+    
     for _, row in df.iterrows():
         rsid = str(row['MarkerName']).strip()
         chr_val = str(row['Chromosome']).strip()
         try:
+            chr_val = str(int(float(chr_val)))
+        except (ValueError, TypeError):
+            pass
+        
+        try:
             pos_val = int(float(row['Position']))
             coord_dict[rsid] = (chr_val, pos_val)
+            n_parsed += 1
         except (ValueError, TypeError):
+            n_failed += 1
             continue
+    
+    logger.info(f"Coordinate mapping: {n_parsed} successfully parsed, {n_failed} failed")
     
     return coord_dict
 
@@ -529,7 +560,7 @@ def main():
                 continue
             
             logger.info(f"Building coordinate mapping from {meta_file}")
-            meta_coord_dict = build_meta_coord_dict(meta_file)
+            meta_coord_dict = build_meta_coord_dict(meta_file, logger)
             logger.info(f"Coordinate mapping built: {len(meta_coord_dict)} rsIDs")
             
             df = parse_plink_clumped(clumped_file, analysis_label, meta_coord_dict, logger)
