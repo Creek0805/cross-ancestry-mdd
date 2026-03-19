@@ -4,7 +4,7 @@ run_susiex_finemapping.py
 Perform SuSiEx fine-mapping for each independent locus identified from trans-ancestry meta-analysis.
 
 Workflow per locus:
-  1. Extract EUR and EAS summary statistics for the locus region
+  1. Extract EUR and EAS summary statistics for the locus region from pre-loaded DataFrames
   2. Identify common SNPs between EUR and EAS
   3. Harmonize alleles: align EAS to EUR reference (A1 as effect allele)
      - If EAS_A1 == EUR_A1: keep as-is
@@ -29,7 +29,7 @@ import pandas as pd
 import numpy as np
 
 
-N_CORES = 56
+N_CORES = 16
 
 LOCI_TABLE = Path("result/clumping/independent_loci_merged.txt")
 
@@ -43,6 +43,9 @@ BFILE_EAS = Path("ref_data/plink2_1kg/EAS_1KG")
 SUSIEX_BIN = Path("software/SuSiEx/bin_static/SuSiEx")
 
 OUTPUT_DIR = Path("result/finemapping")
+
+N_GWAS_EUR = 994363
+N_GWAS_EAS = 452552
 
 
 def setup_logging(output_dir: Path) -> logging.Logger:
@@ -73,6 +76,56 @@ def setup_logging(output_dir: Path) -> logging.Logger:
     return logger
 
 
+def load_and_clean_meta(meta_file: Path, ancestry: str, logger: logging.Logger) -> pd.DataFrame:
+    """
+    Load and clean META analysis file once for all loci.
+    
+    Args:
+        meta_file: Path to METAL result file
+        ancestry: Ancestry label (EUR or EAS)
+        logger: Logger instance
+        
+    Returns:
+        Cleaned DataFrame with normalized CHR and POS
+    """
+    logger.info(f"Loading {ancestry} META file: {meta_file}")
+    
+    df = pd.read_csv(meta_file, sep='\t', dtype=str)
+    
+    n_raw = len(df)
+    logger.info(f"[{ancestry}] Loaded {n_raw} raw rows")
+    
+    df = df.dropna(subset=['MarkerName', 'Chromosome', 'Position', 'Allele1', 'Allele2', 'Effect', 'StdErr', 'P-value'])
+    
+    n_after_dropna = len(df)
+    logger.info(f"[{ancestry}] After dropping NaN: {n_after_dropna} rows")
+    
+    def normalize_chr(val):
+        val = str(val).strip()
+        try:
+            return str(int(float(val)))
+        except (ValueError, TypeError):
+            return val
+    
+    df['Chromosome'] = df['Chromosome'].apply(normalize_chr)
+    df['Position'] = df['Position'].astype(float).astype(int)
+    
+    df['BETA'] = df['Effect'].astype(float)
+    df['SE'] = df['StdErr'].astype(float)
+    df['P'] = df['P-value'].astype(float)
+    
+    df['A1'] = df['Allele1'].str.upper()
+    df['A2'] = df['Allele2'].str.upper()
+    
+    df = df.rename(columns={'MarkerName': 'SNP'})
+    
+    df = df[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']]
+    
+    logger.info(f"[{ancestry}] Cleaned META: {len(df)} rows ready for extraction")
+    
+    return df
+
+
 def load_loci_table(loci_file: Path, logger: logging.Logger) -> pd.DataFrame:
     """Load independent loci table."""
     if not loci_file.exists():
@@ -85,13 +138,13 @@ def load_loci_table(loci_file: Path, logger: logging.Logger) -> pd.DataFrame:
     return loci_df
 
 
-def extract_region_sumstats(meta_file: Path, chrom: str, start: int, end: int,
+def extract_region_sumstats(meta_df: pd.DataFrame, chrom: str, start: int, end: int,
                            output_file: Path, ancestry: str, logger: logging.Logger) -> bool:
     """
-    Extract summary statistics for a genomic region from META result file.
+    Extract summary statistics for a genomic region from pre-loaded META DataFrame.
     
     Args:
-        meta_file: Path to METAL result file
+        meta_df: Pre-loaded and cleaned META DataFrame
         chrom: Chromosome (string)
         start: Start position (int)
         end: End position (int)
@@ -103,46 +156,15 @@ def extract_region_sumstats(meta_file: Path, chrom: str, start: int, end: int,
         True if successful, False otherwise
     """
     try:
-        chunksize = 100000
-        chunks = []
+        region_df = meta_df[
+            (meta_df['Chromosome'] == str(chrom)) &
+            (meta_df['Position'] >= start) &
+            (meta_df['Position'] <= end)
+        ].copy()
         
-        for chunk in pd.read_csv(meta_file, sep='\t', chunksize=chunksize, dtype=str):
-            chunk = chunk.dropna(subset=['MarkerName', 'Chromosome', 'Position', 'Allele1', 'Allele2'])
-            
-            chunk['Chromosome'] = chunk['Chromosome'].apply(
-                lambda x: str(int(float(str(x).strip())))
-            )
-            chunk['Position'] = chunk['Position'].astype(float).astype(int)
-            
-            region_chunk = chunk[
-                (chunk['Chromosome'] == str(chrom)) &
-                (chunk['Position'] >= start) &
-                (chunk['Position'] <= end)
-            ]
-            
-            if len(region_chunk) > 0:
-                chunks.append(region_chunk)
-        
-        if not chunks:
+        if len(region_df) == 0:
             logger.warning(f"[{ancestry}] No SNPs found in chr{chrom}:{start}-{end}")
             return False
-        
-        region_df = pd.concat(chunks, ignore_index=True)
-        
-        region_df = region_df.rename(columns={
-            'MarkerName': 'SNP',
-            'Allele1': 'A1',
-            'Allele2': 'A2',
-            'Effect': 'BETA',
-            'StdErr': 'SE',
-            'P-value': 'P'
-        })
-        
-        region_df = region_df[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']]
-        
-        region_df['BETA'] = region_df['BETA'].astype(float)
-        region_df['SE'] = region_df['SE'].astype(float)
-        region_df['P'] = region_df['P'].astype(float)
         
         region_df.to_csv(output_file, sep='\t', index=False)
         
@@ -202,7 +224,7 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
                      eur_harmonized: Path, eas_harmonized: Path,
                      logger: logging.Logger) -> bool:
     """
-    Harmonize EAS alleles to EUR reference.
+    Harmonize EAS alleles to EUR reference using vectorized pandas operations.
     
     Harmonization rules:
     1. EUR A1 is the reference effect allele
@@ -230,51 +252,28 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
     eur_df = eur_df[eur_df['SNP'].isin(common_snps)].copy()
     eas_df = eas_df[eas_df['SNP'].isin(common_snps)].copy()
     
-    eur_df['A1'] = eur_df['A1'].str.upper()
-    eur_df['A2'] = eur_df['A2'].str.upper()
-    eas_df['A1'] = eas_df['A1'].str.upper()
-    eas_df['A2'] = eas_df['A2'].str.upper()
+    merged = eas_df.merge(
+        eur_df[['SNP', 'A1', 'A2']],
+        on='SNP',
+        how='inner',
+        suffixes=('_eas', '_eur')
+    )
     
-    eur_dict = eur_df.set_index('SNP')[['A1', 'A2']].to_dict('index')
+    match_forward = (merged['A1_eas'] == merged['A1_eur']) & (merged['A2_eas'] == merged['A2_eur'])
+    match_flipped = (merged['A1_eas'] == merged['A2_eur']) & (merged['A2_eas'] == merged['A1_eur'])
+    match_any = match_forward | match_flipped
     
-    harmonized_snps = []
-    flipped_count = 0
-    removed_count = 0
+    merged_valid = merged[match_any].copy()
     
-    for idx, row in eas_df.iterrows():
-        snp = row['SNP']
-        
-        if snp not in eur_dict:
-            continue
-        
-        eur_a1 = eur_dict[snp]['A1']
-        eur_a2 = eur_dict[snp]['A2']
-        eas_a1 = row['A1']
-        eas_a2 = row['A2']
-        
-        if eas_a1 == eur_a1 and eas_a2 == eur_a2:
-            harmonized_snps.append(row)
-        
-        elif eas_a1 == eur_a2 and eas_a2 == eur_a1:
-            row_flipped = row.copy()
-            row_flipped['A1'] = eur_a1
-            row_flipped['A2'] = eur_a2
-            row_flipped['BETA'] = -row['BETA']
-            harmonized_snps.append(row_flipped)
-            flipped_count += 1
-        
-        else:
-            removed_count += 1
-            logger.debug(
-                f"Removed ambiguous SNP {snp}: "
-                f"EUR({eur_a1}/{eur_a2}) vs EAS({eas_a1}/{eas_a2})"
-            )
+    n_removed = len(merged) - len(merged_valid)
     
-    if len(harmonized_snps) == 0:
-        logger.warning("No SNPs remaining after harmonization")
-        return False
+    merged_valid['A1'] = np.where(match_flipped[match_any], merged_valid['A1_eur'], merged_valid['A1_eas'])
+    merged_valid['A2'] = np.where(match_flipped[match_any], merged_valid['A2_eur'], merged_valid['A2_eas'])
+    merged_valid['BETA'] = np.where(match_flipped[match_any], -merged_valid['BETA'], merged_valid['BETA'])
     
-    eas_harmonized_df = pd.DataFrame(harmonized_snps)
+    n_flipped = match_flipped[match_any].sum()
+    
+    eas_harmonized_df = merged_valid[['SNP', 'Chromosome', 'Position', 'A1', 'A2', 'BETA', 'SE', 'P']].copy()
     
     final_common_snps = set(eas_harmonized_df['SNP'])
     eur_final = eur_df[eur_df['SNP'].isin(final_common_snps)].copy()
@@ -287,8 +286,12 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
     
     logger.debug(
         f"Harmonization: {len(final_common_snps)} SNPs retained, "
-        f"{flipped_count} flipped, {removed_count} removed"
+        f"{n_flipped} flipped, {n_removed} removed"
     )
+    
+    if len(final_common_snps) == 0:
+        logger.warning("No SNPs remaining after harmonization")
+        return False
     
     return True
 
@@ -296,7 +299,7 @@ def harmonize_alleles(eur_file: Path, eas_file: Path, common_snps_file: Path,
 def extract_ld_matrix(bfile: Path, snp_list: Path, output_prefix: Path,
                      ancestry: str, logger: logging.Logger) -> bool:
     """
-    Extract LD matrix using PLINK.
+    Extract LD matrix using PLINK with single thread.
     
     Args:
         bfile: PLINK bfile prefix
@@ -316,6 +319,7 @@ def extract_ld_matrix(bfile: Path, snp_list: Path, output_prefix: Path,
         "--extract", str(snp_list),
         "--r", "square",
         "--out", str(output_prefix),
+        "--threads", "1",
         "--allow-no-sex"
     ]
     
@@ -338,9 +342,10 @@ def extract_ld_matrix(bfile: Path, snp_list: Path, output_prefix: Path,
 
 def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
               eur_ld: Path, eas_ld: Path,
-              output_prefix: Path, logger: logging.Logger) -> bool:
+              output_prefix: Path, chrom: str, start: int, end: int,
+              logger: logging.Logger) -> bool:
     """
-    Run SuSiEx fine-mapping.
+    Run SuSiEx fine-mapping with complete parameter set.
     
     Args:
         eur_sumstats: EUR summary statistics file
@@ -348,6 +353,9 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         eur_ld: EUR LD matrix file
         eas_ld: EAS LD matrix file
         output_prefix: Output prefix
+        chrom: Chromosome
+        start: Start position
+        end: End position
         logger: Logger instance
         
     Returns:
@@ -357,7 +365,13 @@ def run_susiex(eur_sumstats: Path, eas_sumstats: Path,
         str(SUSIEX_BIN),
         "--sst_file", f"{eur_sumstats},{eas_sumstats}",
         "--ld_file", f"{eur_ld},{eas_ld}",
+        "--n_gwas", f"{N_GWAS_EUR},{N_GWAS_EAS}",
+        "--pop", "EUR,EAS",
+        "--chr", str(chrom),
+        "--bp", f"{start},{end}",
         "--n_sig", "5",
+        "--pval_thresh", "1",
+        "--maf", "0.01",
         "--max_iter", "100",
         "--out_dir", str(output_prefix.parent),
         "--out_name", output_prefix.name
@@ -382,12 +396,12 @@ def process_single_locus(args):
     Worker function for parallel processing of a single locus.
     
     Args:
-        args: Tuple of (locus_row, log_file, output_dir)
+        args: Tuple of (locus_row, log_file, output_dir, meta_eur_df, meta_eas_df)
         
     Returns:
         Tuple of (locus_id, success, message)
     """
-    locus_row, log_file, output_dir_str = args
+    locus_row, log_file, output_dir_str, meta_eur_df, meta_eas_df = args
     
     logger = logging.getLogger(f"worker_{locus_row['Locus_ID']}")
     logger.setLevel(logging.DEBUG)
@@ -418,12 +432,12 @@ def process_single_locus(args):
         eur_sumstats = tmp_path / "EUR_sumstats.txt"
         eas_sumstats = tmp_path / "EAS_sumstats.txt"
         
-        logger.debug(f"[{locus_id}] Step 1: Extracting EUR region")
-        if not extract_region_sumstats(META_EUR, chrom, start, end, eur_sumstats, "EUR", logger):
+        logger.debug(f"[{locus_id}] Step 1: Extracting EUR region from pre-loaded DataFrame")
+        if not extract_region_sumstats(meta_eur_df, chrom, start, end, eur_sumstats, "EUR", logger):
             return (locus_id, False, "EUR extraction failed")
         
-        logger.debug(f"[{locus_id}] Step 1: Extracting EAS region")
-        if not extract_region_sumstats(META_EAS, chrom, start, end, eas_sumstats, "EAS", logger):
+        logger.debug(f"[{locus_id}] Step 1: Extracting EAS region from pre-loaded DataFrame")
+        if not extract_region_sumstats(meta_eas_df, chrom, start, end, eas_sumstats, "EAS", logger):
             return (locus_id, False, "EAS extraction failed")
         
         common_snps_file = tmp_path / "common_snplist.txt"
@@ -436,7 +450,7 @@ def process_single_locus(args):
         eur_harmonized = tmp_path / "EUR_harmonized.txt"
         eas_harmonized = tmp_path / "EAS_harmonized.txt"
         
-        logger.debug(f"[{locus_id}] Step 2: Harmonizing alleles")
+        logger.debug(f"[{locus_id}] Step 2: Harmonizing alleles (vectorized)")
         if not harmonize_alleles(eur_sumstats, eas_sumstats, common_snps_file,
                                  eur_harmonized, eas_harmonized, logger):
             return (locus_id, False, "Harmonization failed")
@@ -454,11 +468,11 @@ def process_single_locus(args):
         eur_ld_prefix = tmp_path / "EUR_ld"
         eas_ld_prefix = tmp_path / "EAS_ld"
         
-        logger.debug(f"[{locus_id}] Step 3: Extracting EUR LD matrix")
+        logger.debug(f"[{locus_id}] Step 3: Extracting EUR LD matrix (single-threaded)")
         if not extract_ld_matrix(BFILE_EUR, harmonized_snp_list, eur_ld_prefix, "EUR", logger):
             return (locus_id, False, "EUR LD extraction failed")
         
-        logger.debug(f"[{locus_id}] Step 3: Extracting EAS LD matrix")
+        logger.debug(f"[{locus_id}] Step 3: Extracting EAS LD matrix (single-threaded)")
         if not extract_ld_matrix(BFILE_EAS, harmonized_snp_list, eas_ld_prefix, "EAS", logger):
             return (locus_id, False, "EAS LD extraction failed")
         
@@ -467,9 +481,9 @@ def process_single_locus(args):
         
         output_prefix = locus_dir / f"{locus_id}_susiex"
         
-        logger.debug(f"[{locus_id}] Step 4: Running SuSiEx")
+        logger.debug(f"[{locus_id}] Step 4: Running SuSiEx with complete parameters")
         if not run_susiex(eur_harmonized, eas_harmonized, eur_ld_file, eas_ld_file,
-                         output_prefix, logger):
+                         output_prefix, chrom, start, end, logger):
             return (locus_id, False, "SuSiEx failed")
         
         shutil.copy(eur_harmonized, locus_dir / "EUR_sumstats_harmonized.txt")
@@ -486,13 +500,14 @@ def main():
     
     Pipeline:
       1. Load independent loci table
-      2. For each locus in parallel:
-         a. Extract EUR and EAS summary statistics
+      2. Pre-load and clean EUR and EAS META files once
+      3. For each locus in parallel:
+         a. Extract EUR and EAS summary statistics from pre-loaded DataFrames
          b. Identify common SNPs
-         c. Harmonize alleles
-         d. Extract LD matrices
-         e. Run SuSiEx
-      3. Collect and report results
+         c. Harmonize alleles (vectorized)
+         d. Extract LD matrices (single-threaded PLINK)
+         e. Run SuSiEx with complete parameters
+      4. Collect and report results
     """
     logger = setup_logging(OUTPUT_DIR)
     logger.info("=" * 70)
@@ -507,10 +522,25 @@ def main():
         logger.error("No loci to process. Exiting.")
         return
     
+    logger.info("=" * 70)
+    logger.info("Pre-loading and cleaning META files")
+    logger.info("=" * 70)
+    
+    meta_eur_df = load_and_clean_meta(META_EUR, "EUR", logger)
+    meta_eas_df = load_and_clean_meta(META_EAS, "EAS", logger)
+    
+    if meta_eur_df.empty or meta_eas_df.empty:
+        logger.error("Failed to load META files. Exiting.")
+        return
+    
+    logger.info("=" * 70)
+    logger.info("META files loaded successfully, starting parallel processing")
+    logger.info("=" * 70)
+    
     log_file = list(OUTPUT_DIR.glob("finemapping_*.log"))[0]
     
     worker_args = [
-        (row, str(log_file), str(OUTPUT_DIR))
+        (row, str(log_file), str(OUTPUT_DIR), meta_eur_df, meta_eas_df)
         for _, row in loci_df.iterrows()
     ]
     
