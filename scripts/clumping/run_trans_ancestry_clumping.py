@@ -37,10 +37,10 @@ BFILE      = Path("ref_data/plink2_1kg/MixedPanel_rsid")
 PLINK_BIN  = "software/plink_projects/plink"
 OUTPUT_DIR = Path("result/clumping")
 
-CLUMP_P1  = "5e-8"
-CLUMP_P2  = "0.05"
-CLUMP_R2  = "0.1"
-CLUMP_KB  = "500"
+CLUMP_P1 = "5e-8"
+CLUMP_P2 = "0.05"
+CLUMP_R2 = "0.1"
+CLUMP_KB = "500"
 
 # Meta-analysis result files and their column mappings.
 ANALYSES = [
@@ -265,7 +265,7 @@ def load_and_reformat(analysis: dict, bim_index: dict,
         return None, None
 
     # Build reverse-mapping table: bim_id -> rsid + split coordinate columns.
-    # BIM ID format is CHR:POS:REF:ALT; split into four columns.
+    # BIM ID format is CHR:POS:REF:ALT; split into four independent columns.
     def parse_bim_id(bim_id):
         parts = str(bim_id).split(':')
         if len(parts) == 4:
@@ -401,4 +401,4 @@ def parse_and_annotate(output_prefix: Path, id_map: pd.DataFrame,
 
     # Reorder: annotation columns immediately follow the PLINK SNP/BP/P columns.
     front_cols = ['CHR', 'F', 'SNP', 'BP', 'P', 'rsid', 'chr', 'pos', 'ref', 'alt']
-    remaining  = [c for c in annotated.columns if
+    remaining  = [c for c in annotated.columns if c not in front_cols]
