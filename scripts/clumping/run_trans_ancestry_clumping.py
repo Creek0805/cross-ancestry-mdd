@@ -33,9 +33,9 @@ import pandas as pd
 # Configuration
 # ---------------------------------------------------------------------------
 
-BFILE        = Path("/home/wangwenhao/Workspace/ref_data/plink2_1kg/MixedPanel_rsid")
-PLINK_BIN    = "plink"
-OUTPUT_DIR   = Path("/home/wangwenhao/Workspace/projects/MDD_meta/results/clumping")
+BFILE        = Path("ref_data/plink2_1kg/MixedPanel_rsid")
+PLINK_BIN    = "software/plink_projects/plink"
+OUTPUT_DIR   = Path("result/clumping")
 
 CLUMP_P1     = "5e-8"
 CLUMP_P2     = "0.05"
