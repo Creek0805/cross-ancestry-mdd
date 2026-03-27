@@ -39,6 +39,7 @@ SUSIEX_BIN = Path("software/SuSiEx/bin_static/SuSiEx")
 PLINK_BIN = Path("software/SuSiEx/utilities/plink")
 
 OUTPUT_DIR = Path("result/finemapping")
+LOCI_OUTPUT_DIR = OUTPUT_DIR / "loci"
 
 GWAS_SAMPLE_SIZES = {
     "EUR": 994363,
@@ -560,6 +561,7 @@ def process_single_locus(args):
 def main():
     """Main workflow orchestrator with parallel processing across loci."""
     logger, log_file = setup_logging(OUTPUT_DIR)
+    LOCI_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     logger.info("=" * 70)
     logger.info("SuSiEx fine-mapping pipeline started")
     logger.info("Server resources: 64 cores, 128GB RAM")
@@ -592,7 +594,7 @@ def main():
     logger.info("=" * 70)
 
     worker_args = [
-        (row, str(log_file), str(OUTPUT_DIR))
+        (row, str(log_file), str(LOCI_OUTPUT_DIR))
         for _, row in loci_df.iterrows()
     ]
 
