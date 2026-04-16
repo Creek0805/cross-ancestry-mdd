@@ -69,4 +69,7 @@ venv/
 .DS_Store
 Thumbs.db
 .vscode/
-.idea/
+.idea/.claude/
+tests/
+.claude
+.claude/
